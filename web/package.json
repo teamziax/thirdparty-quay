@@ -126,7 +126,7 @@
   },
   "overrides": {
     "axios": "^1.19.0",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.2",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "@types/react": "^18.2.0",
@@ -148,7 +148,7 @@
   "pnpm": {
     "overrides": {
       "axios": "^1.19.0",
-      "cross-spawn": "^7.0.6",
+      "cross-spawn": "^7.1.2",
       "react": "^18.2.0",
       "react-dom": "^18.2.0",
       "@types/react": "^18.2.0",
