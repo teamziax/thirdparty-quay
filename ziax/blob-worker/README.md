@@ -7,7 +7,8 @@ Use a private bucket dedicated to this registry. Keep anonymous access disabled.
 
 ## Configuration
 
-This is a template for a **test registry running the matching Ziax build**. Render each
+This is a proposed template for the matching Ziax build. For a test registry, replace
+the production hostname in both this example and the Worker configuration. Render each
 placeholder as a quoted string via External Secrets. Keep the logical location ID and
 prefix unchanged when moving an existing registry. The signed URL expires in at most
 600 seconds. The stock config-tool accepts the CloudFlareStorage envelope. This build
@@ -22,7 +23,7 @@ DISTRIBUTED_STORAGE_CONFIG:
       storage_path: /datastorage/registry
       s3_access_key: "<registry application key ID>"
       s3_secret_key: "<registry application key>"
-      cloudflare_domain: blobs.ziax.dev
+      cloudflare_domain: cr-blobs.ziax.ltd
       cloudflare_signing_key: "<PEM RSA private key>"
 DISTRIBUTED_STORAGE_PREFERENCE: [rgw]
 DISTRIBUTED_STORAGE_DEFAULT_LOCATIONS: [rgw]
@@ -41,8 +42,11 @@ deployment secret manager. Keep production and test keys, buckets and hostnames 
 | `B2_KEY_ID`, `B2_APPLICATION_KEY` | Separate application key, readFiles only, scoped to the bucket and `datastorage/registry/` prefix |
 | `LOG_METRICS` | Optional `true` to emit byte counts during a controlled rehearsal |
 
-The production hostname in `wrangler.jsonc` is a proposal. Use a different name and a
-staging hostname for a rehearsal, and change Quay's domain to match. Keep the Workers
+Quay keeps image names and logins under `cr.ziax.ltd`. After authorising a blob GET,
+Quay returns a 302 with the signed URL on `cr-blobs.ziax.ltd`. The client follows it
+automatically. Allow HTTPS to both hosts. Moving the Worker to a path on the registry
+host would still require that second GET, though it could reuse the registry connection.
+Check the zone's Argo settings and billing before cutover. Keep the Workers
 Paid subscription. Do not enable automatic full-response caching ahead of the Worker.
 Keep invocation and access logs free of signed query strings. For rotation, stage a new
 hostname and verifier before changing the Quay key, then keep the old verifier serving

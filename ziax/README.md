@@ -1,6 +1,9 @@
 # quay.io/ziax/quay
 
-This branch prepares Ziax's Quay: upstream's image, with this branch's changes written over it. To deploy this build on `cr.ziax.ltd` after the matching operator upgrade, cluster-configuration's `project-quay` Subscription names it in `RELATED_IMAGE_COMPONENT_QUAY` (`components/operators/base/quay/project-quay.yaml`). Keep the override until upstream can provide both the required upload performance and private layer delivery, or migrate off the custom driver first.
+This review branch overlays Ziax's changes on the published Project Quay 3.18.4 image.
+Pushing the branch does not publish a container, deploy the Worker or change storage.
+Only deploy an image matching the installed operator. See the [storage migration plan](storage-migration.md)
+before changing the object store or upgrading a registry using the B2 driver.
 
 ## What this branch changes
 
@@ -43,7 +46,7 @@ python3, from a full clone, since `build.sh` needs the branch's history back to 
 
 ```sh
 git clone https://github.com/teamziax/thirdparty-quay && cd thirdparty-quay
-git checkout ziax/3.18.4          # the branch to publish, ziax/<version> after a bump
+git checkout zulu/quay-3.18.4-b2
 
 # Build and test only, pushing nothing. Rootless podman builds and tests too, but doesn't publish:
 #   CONTAINER_ENGINE=podman SMOKE_UID=12345 ziax/build.sh

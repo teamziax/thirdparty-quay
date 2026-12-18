@@ -6,7 +6,7 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [
-    { "pattern": "blobs.ziax.dev", "custom_domain": true }
+    { "pattern": "cr-blobs.ziax.ltd", "custom_domain": true }
   ],
   "observability": { "enabled": false }
 }
