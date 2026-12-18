@@ -1,16 +1,18 @@
 import base64
 import logging
+import re
+import time
 import urllib.parse
 from datetime import datetime, timedelta
 from functools import lru_cache
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 logger = logging.getLogger(__name__)
 
-from storage.cloud import S3Storage, is_in_network_request
+from storage.cloud import RadosGWStorage, S3Storage, is_in_network_request
 
 
 class CloudFlareS3Storage(S3Storage):
@@ -120,3 +122,71 @@ class CloudFlareS3Storage(S3Storage):
             return serialization.load_pem_private_key(
                 key_file.read(), password=None, backend=default_backend()
             )
+
+
+class BackblazeCloudFlareStorage(RadosGWStorage):
+    """Write directly to private B2. Only redirect authorised, immutable OCI blobs."""
+
+    def __init__(
+        self,
+        context,
+        storage_path,
+        s3_bucket,
+        s3_access_key,
+        s3_secret_key,
+        b2_region,
+        cloudflare_domain,
+        cloudflare_signing_key,
+    ):
+        if not re.fullmatch(r"[a-z]{2}-[a-z]+-[0-9]{3}", b2_region):
+            raise ValueError("Invalid B2 region")
+        if not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", cloudflare_domain):
+            raise ValueError("Expected a lowercase Worker hostname")
+        if storage_path.strip("/") != "datastorage/registry":
+            raise ValueError("Expected the registry prefix used by the blob Worker")
+        self.edge = "https://" + cloudflare_domain
+        self.signer = serialization.load_pem_private_key(
+            cloudflare_signing_key.encode("ascii"), password=None
+        )
+        if not isinstance(self.signer, rsa.RSAPrivateKey) or self.signer.key_size < 2048:
+            raise ValueError("Expected an RSA signing key of at least 2048 bits")
+
+        # RadosGWStorage supports an explicit endpoint AND a SigV4 region,
+        # including server-side multipart copy. S3Storage infers an AWS host.
+        super().__init__(
+            context,
+            hostname=f"s3.{b2_region}.backblazeb2.com",
+            is_secure=True,
+            storage_path=storage_path,
+            access_key=s3_access_key,
+            secret_key=s3_secret_key,
+            bucket_name=s3_bucket,
+            region_name=b2_region,
+            signature_version="s3v4",
+        )
+
+    def get_direct_download_url(
+        self, path, request_ip=None, expires_in=60, requires_cors=False, head=False, **kwargs
+    ):
+        if "blob_size" not in kwargs:
+            # Preserve the storage API for non-registry consumers such as log exports.
+            return super().get_direct_download_url(path, request_ip, expires_in, requires_cors, head)
+
+        size = kwargs["blob_size"]
+        if requires_cors or not isinstance(size, int) or not 0 <= size <= 20 * 1024**3:
+            return None
+        if not re.fullmatch(
+            r"(?:sha256/[a-f0-9]{2}/[a-f0-9]{64}|sha512/[a-f0-9]{2}/[a-f0-9]{128})", path
+        ):
+            return None
+        algorithm, prefix, digest = path.split("/")
+        if prefix != digest[:2]:
+            return None
+
+        # Sign only the immutable path and its length. Never forward S3 credentials,
+        # repository names, or usernames to the client or key the cache by token.
+        expires = int(time.time()) + min(expires_in, 600)
+        url = f"{self.edge}/v1/{algorithm}/{digest}?size={size}&expires={expires}"
+        signature = self.signer.sign(url.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+        encoded = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+        return f"{url}&signature={encoded}"

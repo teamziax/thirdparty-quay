@@ -1,6 +1,6 @@
 # quay.io/ziax/quay
 
-This branch prepares Ziax's Quay: upstream's image, with this branch's changes written over it. To deploy this build on `cr.ziax.ltd` after the matching operator upgrade, cluster-configuration's `project-quay` Subscription names it in `RELATED_IMAGE_COMPONENT_QUAY` (`components/operators/base/quay/project-quay.yaml`). The fork is temporary. It carries changes until a Quay release has them, and then the override goes.
+This branch prepares Ziax's Quay: upstream's image, with this branch's changes written over it. To deploy this build on `cr.ziax.ltd` after the matching operator upgrade, cluster-configuration's `project-quay` Subscription names it in `RELATED_IMAGE_COMPONENT_QUAY` (`components/operators/base/quay/project-quay.yaml`). Keep the override until upstream can provide both the required upload performance and private layer delivery, or migrate off the custom driver first.
 
 ## What this branch changes
 
@@ -10,13 +10,19 @@ The upload fix carried from our 3.18.1 branch adds `BLOB_UPLOAD_CLIENT_BODY_BUFF
 - **Tested.** This image with `4m`, behind a simulated 77 ms link capped at 14 MB/s, took HTTP/2 uploads from 0.82 MB/s to 13.13 MB/s, the same as HTTP/1.1 (13.11 MB/s). Each upload in flight holds up to that much nginx memory.
 - **Upstream.** The same change, with tests, is on `bruce/blob-upload-client-body-buffer-size`, based on master and following upstream's #7714 (`BLOB_UPLOAD_CLIENT_BODY_TIMEOUT`), for an upstream pull request.
 
+The optional [B2 driver and blob Worker](blob-worker/README.md) add private layer downloads.
+An existing RGW deployment continues using its original driver. A registry using the B2
+extension must switch back to the standard RadosGWStorage configuration for the same B2
+bucket before removing the image override for a future operator upgrade. Test that
+transition in a rehearsal. Stock Quay cannot interpret our extended CloudFlareStorage fields.
+
 ## How it is built
 
 By hand, at each Quay bump: `build.sh`, run on a machine with Docker, builds the image, tests it and publishes it. It
 built on TeamCity's *Third-Party / Quay* for every push to a `ziax/*` branch until December 2026, when that project was
 retired. `source.env` pins what it builds on:
 
-- `BASE_IMAGE`: upstream's `quay.io/projectquay/quay:3.18.4` for linux/amd64, by digest. 
+- `BASE_IMAGE`: upstream's `quay.io/projectquay/quay:3.18.4` for linux/amd64, by digest.
 - `BASE_COMMIT`: the commit that image was built from. The published 3.18.4 image includes backports after the tag. On 18 December 2026, all 75 of the differing files found in the image matched one release-branch commit, `028f7fa9`. `find-base-commit.sh` finds it (see *Upgrading Quay*).
 
 `build.sh`:

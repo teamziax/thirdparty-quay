@@ -9,7 +9,7 @@ from storage.cloud import (
     S3Storage,
     STSS3Storage,
 )
-from storage.cloudflarestorage import CloudFlareS3Storage
+from storage.cloudflarestorage import BackblazeCloudFlareStorage, CloudFlareS3Storage
 from storage.distributedstorage import DistributedStorage
 from storage.downloadproxy import DownloadProxy
 from storage.fakestorage import FakeStorage
@@ -46,6 +46,10 @@ def get_storage_driver(location, chunk_cleanup_queue, config_provider, ip_resolv
     driver = storage_params[0]
     parameters = storage_params[1]
     driver_class = STORAGE_DRIVER_CLASSES.get(driver, FakeStorage)
+    # The operator and the image's compiled config-tool know CloudFlareStorage.
+    # Select the B2 implementation only for this explicit backend.
+    if driver == "CloudFlareStorage" and "b2_region" in parameters:
+        driver_class = BackblazeCloudFlareStorage
     context = StorageContext(location, chunk_cleanup_queue, config_provider, ip_resolver)
     return driver_class(context, **parameters)
 
