@@ -143,6 +143,7 @@ def download_blob(namespace_name, repo_name, digest, registry_model):
         namespace=namespace_name,
         repo_name=repo_name,
         cdn_specific=_is_cdn_specific(namespace_name),
+        blob_size=blob.compressed_size,
     )
     if direct_download_url:
         logger.debug("Returning direct download URL")

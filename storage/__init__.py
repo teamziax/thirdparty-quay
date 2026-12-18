@@ -9,7 +9,7 @@ from storage.cloud import (
     S3Storage,
     STSS3Storage,
 )
-from storage.cloudflarestorage import CloudFlareS3Storage
+from storage.cloudflarestorage import CloudFlareS3Storage, R2CloudFlareStorage
 from storage.distributedstorage import DistributedStorage
 from storage.downloadproxy import DownloadProxy
 from storage.fakestorage import FakeStorage
@@ -46,6 +46,10 @@ def get_storage_driver(location, chunk_cleanup_queue, config_provider, ip_resolv
     driver = storage_params[0]
     parameters = storage_params[1]
     driver_class = STORAGE_DRIVER_CLASSES.get(driver, FakeStorage)
+    # The operator and the image's compiled config-tool know CloudFlareStorage.
+    # Existing CloudFlareStorage deployments keep their existing S3 driver.
+    if driver == "CloudFlareStorage" and "r2_account_id" in parameters:
+        driver_class = R2CloudFlareStorage
     context = StorageContext(location, chunk_cleanup_queue, config_provider, ip_resolver)
     return driver_class(context, **parameters)
 

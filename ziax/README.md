@@ -69,3 +69,52 @@ bump comes every few months, and the build takes a few minutes by hand.
   1. In cluster-configuration, remove `RELATED_IMAGE_COMPONENT_QUAY` from the Subscription, so the operator goes back to upstream's image of its own version.
   2. Approve the operator's upgrade, which runs the new release's migrations with upstream's image.
   3. Find the commit the new upstream image was built from: `ziax/find-base-commit.sh quay.io/projectquay/quay@sha256:<new digest> upstream/redhat-<x.y> v<new version>`, after fetching upstream's branch and tags. Branch `ziax/<new version>` from it, carry this branch's commits over, and set the `BASE_` values. Publish its image by hand (*Building and publishing by hand*), then put its digest back in the Subscription.
+
+## Private R2 storage and signed layer redirects
+
+The R2 extension is opt-in. Deploy the Worker and verify signed downloads
+before switching storage. Upgrade the operator on the original backend first.
+Changing the image alone leaves the existing RadosGWStorage backend in use.
+
+Keep the existing storage location ID and root path. This example uses
+`rgw`. Mount a dedicated Ed25519 private key in PKCS#8 PEM format as
+`quay-blobs.pem` alongside `config.yaml`. The Worker needs its public key
+in base64-encoded DER SubjectPublicKeyInfo format and a
+binding to this same private bucket. Store actual credentials in the config
+bundle secret. Give Quay its own bucket-scoped R2 credentials for reads,
+writes, multipart upload management and deletes.
+
+```yaml
+DISTRIBUTED_STORAGE_CONFIG:
+  rgw:
+    - CloudFlareStorage
+    - r2_account_id: "<account ID>"
+      s3_bucket: "<bucket>"
+      s3_access_key: "<R2 access key ID>"
+      s3_secret_key: "<R2 secret access key>"
+      storage_path: /datastorage/registry
+      cloudflare_domain: blobs.example.org
+      cloudflare_privatekey_filename: quay-blobs.pem
+DISTRIBUTED_STORAGE_PREFERENCE: [rgw]
+DISTRIBUTED_STORAGE_DEFAULT_LOCATIONS: [rgw]
+FEATURE_PROXY_STORAGE: false
+```
+
+The image's config-tool recognizes the CloudFlareStorage fields. The fork
+selects R2 only when r2_account_id is present. For authenticated OCI blob
+pulls, Quay signs the absolute URL through the expires parameter in
+`https://<host>/v1/<algorithm>/<digest>?size=<bytes>&expires=<unix>&signature=<base64url>`.
+Sign the ASCII URL directly with Ed25519. Encode the 64-byte signature
+as 86 unpadded base64url characters. Deploy and verify the corresponding
+Worker public key before enabling these redirects.
+The URL lasts at most 60 seconds. Legacy keys and layers larger than
+20 GiB stream through Quay. Pushes still use the standard registry protocol.
+
+Test uniform and uneven PATCH sizes against a disposable R2 bucket. R2
+requires equal non-final multipart sizes. Incompatible uploads stream back
+through Quay for reassembly, so budget for that extra traffic.
+
+Before a later operator upgrade, switch back to stock-compatible
+RadosGWStorage on the same R2 bucket and prefix with the account S3
+endpoint, SigV4 and region `auto`. Rehearse pushes and pulls and pause writes
+during migration. Upstream Quay cannot consume the R2-specific settings.
