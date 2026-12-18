@@ -593,7 +593,7 @@ class _CloudStorage(BaseStorageV2):
             # Attempt to clean up all the chunks.
             for chunk in chunk_list:
                 try:
-                    self.get_cloud_bucket().Object(chunk.path).delete()
+                    self.get_cloud_bucket().Object(self._init_path(chunk.path)).delete()
                 except (botocore.exceptions.ClientError, IOError):
                     # We failed to delete a chunk. This sucks, but we shouldn't fail the push.
                     msg = "Failed to clean up chunk %s for reupload of %s"
