@@ -77,8 +77,9 @@ before switching storage. Upgrade the operator on the original backend first.
 Changing the image alone leaves the existing RadosGWStorage backend in use.
 
 Keep the existing storage location ID and root path. This example uses
-`rgw`. Mount a dedicated RSA private key as `quay-blobs.pem` alongside
-`config.yaml`. The Worker needs its base64-encoded DER public key and a
+`rgw`. Mount a dedicated Ed25519 private key in PKCS#8 PEM format as
+`quay-blobs.pem` alongside `config.yaml`. The Worker needs its public key
+in base64-encoded DER SubjectPublicKeyInfo format and a
 binding to this same private bucket. Store actual credentials in the config
 bundle secret. Give Quay its own bucket-scoped R2 credentials for reads,
 writes, multipart upload management and deletes.
@@ -103,7 +104,9 @@ The image's config-tool recognizes the CloudFlareStorage fields. The fork
 selects R2 only when r2_account_id is present. For authenticated OCI blob
 pulls, Quay signs the absolute URL through the expires parameter in
 `https://<host>/v1/<algorithm>/<digest>?size=<bytes>&expires=<unix>&signature=<base64url>`.
-The signature uses RSA PKCS#1 v1.5 with SHA-256 and no base64 padding.
+Sign the ASCII URL directly with Ed25519. Encode the 64-byte signature
+as 86 unpadded base64url characters. Deploy and verify the corresponding
+Worker public key before enabling these redirects.
 The URL lasts at most 60 seconds. Legacy keys and layers larger than
 20 GiB stream through Quay. Pushes still use the standard registry protocol.
 

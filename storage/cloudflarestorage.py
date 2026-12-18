@@ -9,7 +9,7 @@ from functools import lru_cache
 from botocore.config import Config
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 from storage.cloud import RadosGWStorage, S3Storage, is_in_network_request
 
@@ -155,11 +155,8 @@ class R2CloudFlareStorage(RadosGWStorage):
             cloudflare_privatekey_filename, mode="rb"
         ) as key:
             self.signer = serialization.load_pem_private_key(key.read(), password=None)
-        if (
-            not isinstance(self.signer, rsa.RSAPrivateKey)
-            or not 2048 <= self.signer.key_size <= 6144
-        ):
-            raise ValueError("Expected a 2048 to 6144 bit RSA signing key")
+        if not isinstance(self.signer, ed25519.Ed25519PrivateKey):
+            raise ValueError("Expected an Ed25519 signing key")
 
         super().__init__(
             context,
@@ -224,6 +221,6 @@ class R2CloudFlareStorage(RadosGWStorage):
         # repository names, or usernames to the client or key the cache by token.
         expires = int(time.time()) + min(expires_in, 60)
         url = f"{self.edge}/v1/{algorithm}/{digest}?size={size}&expires={expires}"
-        signature = self.signer.sign(url.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+        signature = self.signer.sign(url.encode("ascii"))
         encoded = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
         return f"{url}&signature={encoded}"

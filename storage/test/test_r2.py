@@ -5,8 +5,8 @@ from urllib.parse import urlsplit
 
 import boto3
 import pytest
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from moto import mock_aws
 
 from storage import get_storage_driver
@@ -16,7 +16,7 @@ from storage.distributedstorage import DistributedStorage
 
 @pytest.fixture(scope="module")
 def signing_key():
-    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return ed25519.Ed25519PrivateKey.generate()
 
 
 @pytest.fixture
@@ -73,13 +73,17 @@ def test_redirect_without_origin_lookup(settings, signing_key, algorithm, length
         )
     payload, encoded = url.split("&signature=")
     assert payload == f"https://blobs.example.org/v1/{algorithm}/{digest}?size=42&expires=123516"
-    signing_key.public_key().verify(
-        base64.urlsafe_b64decode(encoded + "=="),
-        payload.encode(),
-        padding.PKCS1v15(),
-        hashes.SHA256(),
-    )
+    assert len(encoded) == 86
+    signature = base64.urlsafe_b64decode(encoded + "==")
+    assert base64.urlsafe_b64encode(signature).decode().rstrip("=") == encoded
+    signing_key.public_key().verify(signature, payload.encode("ascii"))
     assert urlsplit(url).hostname == settings["cloudflare_domain"]
+
+
+def test_r2_rejects_legacy_rsa_key(settings):
+    legacy = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(ValueError, match="Ed25519"):
+        backend(settings, legacy)
 
 
 @pytest.mark.parametrize("path", ["uploads/temp", "sharedimages/u/layer", "sha256/ff/" + "a" * 64])
