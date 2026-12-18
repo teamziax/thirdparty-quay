@@ -8,7 +8,8 @@ const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 20
 const partSize = 64 * 1024 * 1024;
 const small = Buffer.from("registry layer");
 const digest = createHash("sha256").update(small).digest("hex");
-const bigSize = 8 * partSize + 1000;
+// Synthetic layer near the largest single production upload seen in the sample.
+const bigSize = 923_559_305;
 const bigDigest = largeLayerDigest();
 const host = "https://blobs.example.org";
 const calls = [];
@@ -159,7 +160,27 @@ test("do not cache B2 failures, redirects or invalid partial responses", async (
   assert.equal((await read(target)).status, 200);
 });
 
-test("a resumed pull straddling 512 MiB reuses both aligned parts on the next request", async () => {
+async function waitForPart(start) {
+  // For a short range the client can finish before the Worker fills the rest
+  // of the final part. Assert persistence before measuring a warm response.
+  const storage = await mf.getCaches();
+  const cache = await storage.open("quay-blobs-v1");
+  const end = Math.min(start + partSize, bigSize) - 1;
+  const key = host + "/_parts/v1/quay-test/datastorage/registry/sha256/" +
+    bigDigest.slice(0, 2) + "/" + bigDigest + "/" + start + "-" + end;
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    const found = await cache.match(key);
+    if (found) {
+      await found.body.cancel();
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail("Timed out waiting for a complete cached part");
+}
+
+test("a resumed pull straddling 512 MiB reuses both parts once cached", async () => {
   const count = calls.length;
   const start = 8 * partSize - 2;
   const range = "bytes=" + start + "-" + (start + 5);
@@ -169,9 +190,12 @@ test("a resumed pull straddling 512 MiB reuses both aligned parts on the next re
     assert.equal(result.headers.get("content-range"), "bytes " + start + "-" + (start + 5) + "/" + bigSize);
     assert.deepEqual(result.body, Buffer.from([8, 8, 9, 9, 9, 9]));
     assert.equal(calls.length, count + 2);
+    if (ttl === 100) {
+      await waitForPart(8 * partSize);
+    }
   }
   assert.equal(calls.at(-2).range, "bytes=" + (7 * partSize) + "-" + (8 * partSize - 1));
-  assert.equal(calls.at(-1).range, "bytes=" + (8 * partSize) + "-" + (bigSize - 1));
+  assert.equal(calls.at(-1).range, "bytes=" + (8 * partSize) + "-" + (9 * partSize - 1));
 });
 
 function largeLayerDigest() {
@@ -197,7 +221,9 @@ test("a complete layer over 512 MiB streams with the correct digest and stays wa
       hash.update(chunk);
     }
     assert.equal(hash.digest("hex"), bigDigest);
-    if (ttl === 320) {
+    if (ttl === 250) {
+      await waitForPart(Math.floor((bigSize - 1) / partSize) * partSize);
+    } else {
       assert.equal(calls.length, count);
     }
   }
