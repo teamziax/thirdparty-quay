@@ -1,10 +1,10 @@
 # quay.io/ziax/quay
 
-This branch is Ziax's Quay: upstream's image, with this branch's changes written over it. man1-prod1 runs it as `cr.ziax.ltd`, in place of the operator's own image: cluster-configuration's `project-quay` Subscription names it in `RELATED_IMAGE_COMPONENT_QUAY` (`components/operators/base/quay/project-quay.yaml`). The fork is temporary. It carries changes until a Quay release has them, and then the override goes.
+This branch prepares Ziax's Quay: upstream's image, with this branch's changes written over it. To deploy this build on `cr.ziax.ltd` after the matching operator upgrade, cluster-configuration's `project-quay` Subscription names it in `RELATED_IMAGE_COMPONENT_QUAY` (`components/operators/base/quay/project-quay.yaml`). The fork is temporary. It carries changes until a Quay release has them, and then the override goes.
 
 ## What this branch changes
 
-One commit on top of upstream: `BLOB_UPLOAD_CLIENT_BODY_BUFFER_SIZE`, which Quay renders as nginx's `client_body_buffer_size` in the blob-upload location ([PROJQUAY-2855](https://redhat.atlassian.net/browse/PROJQUAY-2855), *Slow uploads when using HTTP2*). man1-prod1's `config.yaml` sets it to `4m`.
+The upload fix carried from our 3.18.1 branch adds `BLOB_UPLOAD_CLIENT_BODY_BUFFER_SIZE`, which Quay renders as nginx's `client_body_buffer_size` in the blob-upload location ([PROJQUAY-2855](https://redhat.atlassian.net/browse/PROJQUAY-2855), *Slow uploads when using HTTP2*). man1-prod1's `config.yaml` sets it to `4m`.
 
 - **Why.** Quay streams blob uploads to its registry workers unbuffered. For an HTTP/2 upload, nginx then makes the stream's flow-control window as large as its body buffer, 64 KiB by default, so a client can send only 64 KiB per round trip: 0.85 MB/s from the TeamCity agents, 77 ms away, against 14 MB/s over HTTP/1.1.
 - **Tested.** This image with `4m`, behind a simulated 77 ms link capped at 14 MB/s, took HTTP/2 uploads from 0.82 MB/s to 13.13 MB/s, the same as HTTP/1.1 (13.11 MB/s). Each upload in flight holds up to that much nginx memory.
@@ -16,8 +16,8 @@ By hand, at each Quay bump: `build.sh`, run on a machine with Docker, builds the
 built on TeamCity's *Third-Party / Quay* for every push to a `ziax/*` branch until December 2026, when that project was
 retired. `source.env` pins what it builds on:
 
-- `BASE_IMAGE`: upstream's `quay.io/projectquay/quay:3.18.1` for linux/amd64, by digest. It is the image man1-prod1 ran before this one.
-- `BASE_COMMIT`: the commit that image was built from. **It is not the `v3.18.1` git tag**: upstream pushed the `3.18.1` image on 2026-10-13 from `redhat-3.18` six days of backports later, and a branch based on the tag would undo those backports in every file it writes over. `find-base-commit.sh` finds it (see *Upgrading Quay*).
+- `BASE_IMAGE`: upstream's `quay.io/projectquay/quay:3.18.4` for linux/amd64, by digest.
+- `BASE_COMMIT`: the commit that image was built from. The published 3.18.4 image includes backports after the tag. On 18 December 2026, all 75 of the differing files found in the image matched one release-branch commit, `028f7fa9`. `find-base-commit.sh` finds it (see *Upgrading Quay*).
 
 `build.sh`:
 
@@ -37,7 +37,7 @@ python3, from a full clone, since `build.sh` needs the branch's history back to 
 
 ```sh
 git clone https://github.com/teamziax/thirdparty-quay && cd thirdparty-quay
-git checkout ziax/3.18.1          # the branch to publish, ziax/<version> after a bump
+git checkout ziax/3.18.4          # the branch to publish, ziax/<version> after a bump
 
 # Build and test only, pushing nothing. Rootless podman builds and tests too, but doesn't publish:
 #   CONTAINER_ENGINE=podman SMOKE_UID=12345 ziax/build.sh
@@ -64,7 +64,7 @@ bump comes every few months, and the build takes a few minutes by hand.
 
 ## Changing it
 
-- **Another change.** Commit it to a branch named `ziax/3.18.1-<topic>`, publish it by hand (*Building and publishing by hand*) if it is to be tried on a cluster, then merge it into `ziax/3.18.1`. Put the digest `build.sh` prints for the merged commit into `RELATED_IMAGE_COMPONENT_QUAY` in cluster-configuration.
+- **Another change.** Commit it to a branch named `ziax/3.18.4-<topic>`, publish it by hand (*Building and publishing by hand*) if it is to be tried on a cluster, then merge it into `ziax/3.18.4`. Put the digest `build.sh` prints for the merged commit into `RELATED_IMAGE_COMPONENT_QUAY` in cluster-configuration.
 - **Upgrading Quay.** The operator migrates the database only when its own version changes, and it migrates with whatever image the override names. With the override still in place, an operator upgrade would run the old release's migrations, record the new version, and never run the new ones. So, in this order:
   1. In cluster-configuration, remove `RELATED_IMAGE_COMPONENT_QUAY` from the Subscription, so the operator goes back to upstream's image of its own version.
   2. Approve the operator's upgrade, which runs the new release's migrations with upstream's image.
