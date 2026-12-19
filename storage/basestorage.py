@@ -38,6 +38,9 @@ class StoragePaths(object):
 
 
 class BaseStorage(StoragePaths):
+    # Opt in only when the partial-upload sweeper covers every staging key.
+    defer_duplicate_cleanup = False
+
     def __init__(self):
         # Set the IO buffer to 64kB
         self.buffer_size = 64 * 1024

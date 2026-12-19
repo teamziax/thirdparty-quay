@@ -346,13 +346,17 @@ class _BlobUploadManager(object):
         # Close the database connection before we perform this operation, as it can take a while
         # and we shouldn't hold the connection during that time.
         with CloseForLongOperation(app_config):
-            # Move the storage into place, or if this was a re-upload, cancel it
+            # Only a verified duplicate can leave its staging keys for the sweeper.
             already_existed = self.storage.exists(
                 {self.blob_upload.location_name}, final_blob_location
             )
             if already_existed:
-                # It already existed, clean up our upload which served as proof that the
-                # uploader had the blob.
+                sweep_enabled = app_config.get("CLEAN_BLOB_UPLOAD_FOLDER", False)
+                if sweep_enabled and self.storage.can_defer_duplicate_cleanup(
+                    self.blob_upload.location_name
+                ):
+                    return True
+
                 self.storage.cancel_chunked_upload(
                     {self.blob_upload.location_name},
                     self.blob_upload.upload_id,

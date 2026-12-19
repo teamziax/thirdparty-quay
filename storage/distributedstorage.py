@@ -97,6 +97,12 @@ class DistributedStorage(StoragePaths):
         """
         return list(self._storages.keys())
 
+    def can_defer_duplicate_cleanup(self, location):
+        # clean_partial_uploads selects the first preferred location.
+        if not self.preferred_locations or location != self.preferred_locations[0]:
+            return False
+        return self._storages[location].defer_duplicate_cleanup
+
     _get_direct_download_url = _location_aware(BaseStorage.get_direct_download_url)
 
     get_direct_upload_url = _location_aware(BaseStorage.get_direct_upload_url)
