@@ -128,6 +128,10 @@ class CloudFlareS3Storage(S3Storage):
 class R2CloudFlareStorage(RadosGWStorage):
     """Use the private R2 S3 endpoint for storage and a Worker for OCI pulls."""
 
+    # Duplicate uploads use the same uploads/<uuid> keys as server-side copies.
+    # Let the existing aged-upload sweep reclaim both, outside the client's PUT.
+    defer_duplicate_cleanup = True
+
     def __init__(
         self,
         context,

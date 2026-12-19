@@ -110,6 +110,13 @@ Worker public key before enabling these redirects.
 The URL lasts at most 60 seconds. Legacy keys and layers larger than
 20 GiB stream through Quay. Pushes still use the standard registry protocol.
 
+For a verified duplicate on the first preferred R2 location, Quay leaves
+the temporary `uploads/` objects for the same sweep as server-side copies.
+Keep `blobuploadcleanupworker` running and monitor the age and volume of
+that prefix. By default the worker runs hourly and removes staging objects
+older than 48 hours. Disabling `CLEAN_BLOB_UPLOAD_FOLDER` restores immediate
+duplicate cleanup. Explicit cancellations still remove their chunks.
+
 Test uniform and uneven PATCH sizes against a disposable R2 bucket. R2
 requires equal non-final multipart sizes. Incompatible uploads stream back
 through Quay for reassembly, so budget for that extra traffic.

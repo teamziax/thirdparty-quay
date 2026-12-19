@@ -1,4 +1,5 @@
 import base64
+from datetime import timedelta
 from io import BytesIO
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
@@ -56,6 +57,9 @@ def test_private_origin(settings, signing_key):
     assert driver._connect_kwargs["config"].signature_version == "s3v4"
     assert driver._init_path("test") == "datastorage/registry/test"
     assert driver.server_side_assembly
+    store = DistributedStorage({"rgw": driver, "other": driver}, ["rgw", "other"])
+    assert store.can_defer_duplicate_cleanup("rgw")
+    assert not store.can_defer_duplicate_cleanup("other")
 
 
 @pytest.mark.parametrize("algorithm, length", [("sha256", 64), ("sha512", 128)])
@@ -160,5 +164,12 @@ def test_chunked_upload_and_delete(settings, signing_key, monkeypatch, sizes, re
             for chunk in driver._chunk_list_from_metadata(metadata):
                 assert not driver.exists(chunk.path)
         assert driver.get_content(path) == b"".join(parts)
+        if len(parts) == 1:
+            chunk = driver._chunk_list_from_metadata(metadata)[0]
+            driver.clean_partial_uploads(timedelta(days=2))
+            assert driver.exists(chunk.path)
+            driver.clean_partial_uploads(timedelta(0))
+            assert not driver.exists(chunk.path)
+            assert driver.get_content(path) == parts[0]
         driver.remove(path)
         assert not driver.exists(path)
