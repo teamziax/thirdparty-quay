@@ -3,15 +3,26 @@ import logging
 import re
 import time
 import urllib.parse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import lru_cache
+from io import BytesIO
 
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
-from storage.cloud import RadosGWStorage, S3Storage, is_in_network_request
+from storage.cloud import (
+    RadosGWStorage,
+    S3Storage,
+    is_in_network_request,
+    multipart_uploads_completed,
+    multipart_uploads_started,
+)
+from util.registry.filelike import READ_UNTIL_END
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +143,10 @@ class R2CloudFlareStorage(RadosGWStorage):
     # Let the existing aged-upload sweep reclaim both, outside the client's PUT.
     defer_duplicate_cleanup = True
 
+    # Keep at most two 8 MiB part bodies in flight per incoming request.
+    _part_size = 8 * 1024 * 1024
+    _parallel_parts = 2
+
     def __init__(
         self,
         context,
@@ -180,6 +195,75 @@ class R2CloudFlareStorage(RadosGWStorage):
             s3={"addressing_style": "path"},
         )
         self._connect_kwargs["config"] = self._connect_kwargs["config"].merge(config)
+
+    def _read_part(self, in_fp, remaining):
+        size = self._part_size
+        if remaining != READ_UNTIL_END:
+            size = min(size, remaining)
+        with BytesIO() as buffer:
+            n = self.stream_write_to_fp(in_fp, buffer, size)
+            if remaining != READ_UNTIL_END and n != size:
+                raise IOError("R2 upload ended before the declared range")
+            return buffer.getvalue()
+
+    def _write_upload_chunk(self, path, in_fp, length, content_type):
+        # A final PUT often omits Content-Range and has no body. Probe the actual
+        # stream before opening an upload. Only the request thread advances the
+        # digest, decompression and quota handlers, even during multipart I/O.
+        client = self.get_cloud_conn()
+        target = {"Bucket": self._bucket_name, "Key": self._init_path(path)}
+        options = {"ContentType": content_type} if content_type else {}
+        upload = None
+        try:
+            body = self._read_part(in_fp, length)
+            if not body:
+                return 0, None
+            if len(body) < self._part_size or len(body) == length:
+                client.put_object(**target, **options, Body=body)
+                return len(body), None
+
+            created = client.create_multipart_upload(**target, **options)
+            upload = dict(target, UploadId=created["UploadId"])
+            multipart_uploads_started.inc()
+            parts = []
+            pending = deque()
+            written = 0
+            with ThreadPoolExecutor(max_workers=self._parallel_parts) as pool:
+                while body:
+                    number = len(parts) + len(pending) + 1
+                    future = pool.submit(client.upload_part, **upload, PartNumber=number, Body=body)
+                    pending.append(future)
+                    written += len(body)
+                    del body
+                    if len(pending) == self._parallel_parts:
+                        self._collect_part(pending, parts)
+                    remaining = READ_UNTIL_END if length == READ_UNTIL_END else length - written
+                    body = self._read_part(in_fp, remaining)
+                while pending:
+                    self._collect_part(pending, parts)
+
+            self._perform_action_with_retry(
+                client.complete_multipart_upload, **upload, MultipartUpload={"Parts": parts}
+            )
+            upload = None
+            multipart_uploads_completed.inc()
+            return written, None
+        except (BotoCoreError, ClientError, IOError) as error:
+            return 0, error
+        finally:
+            # Join in-flight writes before aborting. An incomplete staging key
+            # must never be recorded as a resumable chunk.
+            if upload is not None:
+                try:
+                    client.abort_multipart_upload(**upload)
+                except (BotoCoreError, ClientError, IOError):
+                    logger.exception("Failed to abort R2 staging upload")
+
+    @staticmethod
+    def _collect_part(pending, parts):
+        # CompleteMultipartUpload requires ETags in part order.
+        response = pending.popleft().result()
+        parts.append({"PartNumber": len(parts) + 1, "ETag": response["ETag"]})
 
     def complete_chunked_upload(self, uuid, final_path, storage_metadata):
         chunks = self._chunk_list_from_metadata(storage_metadata)

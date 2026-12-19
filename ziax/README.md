@@ -117,6 +117,13 @@ that prefix. By default the worker runs hourly and removes staging objects
 older than 48 hours. Disabling `CLEAN_BLOB_UPLOAD_FOLDER` restores immediate
 duplicate cleanup. Explicit cancellations still remove their chunks.
 
+The R2 driver reads up to 8 MiB before starting a staging write. It skips
+empty requests, uses one PutObject for small bodies, and sends larger
+bodies in order with up to two 8 MiB parts in flight per request. Budget
+for 16 MiB of part data per active multipart writer plus SDK, nginx and
+application overhead. Hashing and decompression still follow input order.
+An incomplete upload never advances the recorded offset.
+
 Test uniform and uneven PATCH sizes against a disposable R2 bucket. R2
 requires equal non-final multipart sizes. Incompatible uploads stream back
 through Quay for reassembly, so budget for that extra traffic.
