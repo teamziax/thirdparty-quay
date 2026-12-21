@@ -39,6 +39,8 @@ _DEFAULT_RETRY_COUNT = 5
 
 
 class SwiftStorage(BaseStorage):
+    uses_chunk_cleanup_queue = True
+
     def __init__(
         self,
         context,
@@ -482,6 +484,11 @@ class SwiftStorage(BaseStorage):
         self._put_object(
             final_path, b"", headers={"X-Object-Manifest": contained_segments_prefix_path}
         )
+
+    def cleanup_queued_chunk(self, path):
+        """Keep Swift's existing check before removing a queued segment."""
+        if self.exists(path):
+            self.remove(path)
 
     def cancel_chunked_upload(self, uuid, storage_metadata):
         """

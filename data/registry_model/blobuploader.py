@@ -301,7 +301,7 @@ class _BlobUploadManager(object):
             self._validate_digest(expected_digest)
 
         # Finalize the storage.
-        storage_already_existed = self._finalize_blob_storage(app_config)
+        enqueue_cleanup = self._finalize_blob_storage(app_config)
 
         # Convert the upload to a blob.
         computed_digest_str = digest_tools.sha256_digest_from_hashlib(self.blob_upload.sha_state)
@@ -312,6 +312,10 @@ class _BlobUploadManager(object):
             )
             if blob is None:
                 return None
+
+            # Make cleanup visible to the worker only when the blob commit succeeds.
+            if enqueue_cleanup is not None:
+                enqueue_cleanup()
 
         self.committed_blob = blob
         return blob
@@ -338,7 +342,7 @@ class _BlobUploadManager(object):
         When an upload is successful, this ends the uploading process from the storage's
         perspective.
 
-        Returns True if the blob already existed.
+        Return any queue writes to perform inside the blob commit transaction.
         """
         computed_digest = digest_tools.sha256_digest_from_hashlib(self.blob_upload.sha_state)
         final_blob_location = digest_tools.content_path(computed_digest)
@@ -353,7 +357,7 @@ class _BlobUploadManager(object):
             if already_existed:
                 # It already existed, clean up our upload which served as proof that the
                 # uploader had the blob.
-                self.storage.cancel_chunked_upload(
+                return self.storage.prepare_duplicate_cleanup(
                     {self.blob_upload.location_name},
                     self.blob_upload.upload_id,
                     self.blob_upload.storage_metadata,
@@ -362,7 +366,7 @@ class _BlobUploadManager(object):
                 # We were the first ones to upload this image (at least to this location)
                 # Let's copy it into place
                 start_time = time.time()
-                self.storage.complete_chunked_upload(
+                enqueue_cleanup = self.storage.complete_chunked_upload(
                     {self.blob_upload.location_name},
                     self.blob_upload.upload_id,
                     final_blob_location,
@@ -373,5 +377,4 @@ class _BlobUploadManager(object):
                     f"{self.blob_upload.upload_id} with digest {computed_digest} "
                     f"took {time.time() - start_time} seconds"
                 )
-
-        return already_existed
+                return enqueue_cleanup

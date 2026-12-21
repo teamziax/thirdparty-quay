@@ -97,6 +97,13 @@ class DistributedStorage(StoragePaths):
         """
         return list(self._storages.keys())
 
+    @property
+    def chunk_cleanup_locations(self):
+        """Writable locations with a cleanup worker, including non-preferred stores."""
+        if self.readonly_mode:
+            return set()
+        return {name for name, driver in self._storages.items() if driver.uses_chunk_cleanup_queue}
+
     _get_direct_download_url = _location_aware(BaseStorage.get_direct_download_url)
 
     get_direct_upload_url = _location_aware(BaseStorage.get_direct_upload_url)
@@ -124,6 +131,10 @@ class DistributedStorage(StoragePaths):
     cancel_chunked_upload = _location_aware(
         BaseStorageV2.cancel_chunked_upload, requires_write=True
     )
+    prepare_duplicate_cleanup = _location_aware(
+        BaseStorage.prepare_duplicate_cleanup, requires_write=True
+    )
+    cleanup_queued_chunk = _location_aware(BaseStorage.cleanup_queued_chunk, requires_write=True)
 
     def get_direct_download_url(
         self,

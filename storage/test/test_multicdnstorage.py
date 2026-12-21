@@ -1,4 +1,5 @@
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -62,6 +63,16 @@ def test_should_pass_config_no_rules(context, app):
     engine = MultiCDNStorage(context, **test_config)
 
     assert len(engine.providers.keys()) == 3
+    assert engine.uses_chunk_cleanup_queue
+    with patch.object(engine.default_provider, "complete_chunked_upload") as complete:
+        assert engine.complete_chunked_upload("id", "path", {}) is complete.return_value
+        complete.assert_called_once_with("id", "path", {})
+    with patch.object(engine.default_provider, "prepare_duplicate_cleanup") as prepare:
+        assert engine.prepare_duplicate_cleanup("id", {}) is prepare.return_value
+        prepare.assert_called_once_with("id", {})
+    with patch.object(engine.default_provider, "cleanup_queued_chunk") as cleanup:
+        engine.cleanup_queued_chunk("path")
+        cleanup.assert_called_once_with("path")
 
 
 def test_should_fail_config_no_storage_config(context, app):

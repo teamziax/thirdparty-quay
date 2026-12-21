@@ -192,9 +192,10 @@ def test_chunk_upload(storage_engine, chunk_count, force_client_side):
         assert len(metadata[_CHUNKS_KEY]) == index + 1
 
     # Complete the chunked upload.
-    storage_engine.complete_chunked_upload(
+    enqueue = storage_engine.complete_chunked_upload(
         upload_id, "some/chunked/path", metadata, force_client_side=force_client_side
     )
+    assert enqueue is None
 
     # Ensure the file contents are valid.
     if chunk_count != 0:
@@ -225,6 +226,31 @@ def test_cancel_chunked_upload(storage_engine, chunk_count):
     # Ensure all chunks were deleted.
     for chunk in metadata[_CHUNKS_KEY]:
         assert not storage_engine.exists(chunk.path)
+
+
+def test_duplicate_without_queue_cancels_immediately(storage_engine):
+    upload_id, metadata = storage_engine.initiate_chunked_upload()
+    _, metadata, error = storage_engine.stream_upload_chunk(
+        upload_id, 0, 3, BytesIO(b"abc"), metadata
+    )
+    assert error is None
+    assert storage_engine.prepare_duplicate_cleanup(upload_id, metadata) is None
+    assert not storage_engine.exists(metadata[_CHUNKS_KEY][0].path)
+
+
+def test_copy_ranges_start_at_zero_for_each_staging_object(storage_engine):
+    upload_id, metadata = storage_engine.initiate_chunked_upload()
+    first = b"a" * storage_engine.minimum_chunk_size
+    last = b"tail"
+    for offset, data in [(0, first), (len(first), last)]:
+        written, metadata, error = storage_engine.stream_upload_chunk(
+            upload_id, offset, len(data), BytesIO(data), metadata
+        )
+        assert error is None
+        assert written == len(data)
+
+    storage_engine.complete_chunked_upload(upload_id, "some/chunked/path", metadata)
+    assert storage_engine.get_content("some/chunked/path") == first + last
 
 
 def test_large_chunks_upload(storage_engine):

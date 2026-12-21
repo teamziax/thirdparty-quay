@@ -207,6 +207,16 @@ class MultiCDNStorage(BaseStorageV2):
     def cancel_chunked_upload(self, uuid, storage_metadata):
         return self.default_provider.cancel_chunked_upload(uuid, storage_metadata)
 
+    @property
+    def uses_chunk_cleanup_queue(self):
+        return self.default_provider.uses_chunk_cleanup_queue
+
+    def prepare_duplicate_cleanup(self, uuid, storage_metadata):
+        return self.default_provider.prepare_duplicate_cleanup(uuid, storage_metadata)
+
+    def cleanup_queued_chunk(self, path):
+        return self.default_provider.cleanup_queued_chunk(path)
+
     def get_content(self, path):
         """
         Used internally to get the manifest from storage

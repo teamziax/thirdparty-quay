@@ -1,6 +1,8 @@
 import copy
+import json
 import logging
 import os
+import re
 import urllib
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
@@ -119,6 +121,8 @@ class StreamReadKeyAsFile(BufferedIOBase):
 
 
 class _CloudStorage(BaseStorageV2):
+    uses_chunk_cleanup_queue = True
+
     def __init__(
         self,
         context,
@@ -661,31 +665,27 @@ class _CloudStorage(BaseStorageV2):
                     break
 
         if server_side_assembly:
-            # Awesome, we can do this completely server side, now we have to start a new multipart
-            # upload and use copy_part_from_key to set all of the chunks.
             logger.debug("Performing server side assembly of multi-part upload for: %s", final_path)
-            try:
-                if len(chunk_list) == 1:
-                    # If there is only one chunk, we can simply copy the object to the final path
-                    # this is a managed copy which is faster than the sequential
-                    # copy of 5GB (for S3) chunks in the next block
-
-                    chunk_path = self._init_path(chunk_list[0].path)
-
-                    self._perform_action_with_retry(
-                        self.get_cloud_conn().copy,
-                        CopySource={"Bucket": self.get_cloud_bucket().name, "Key": chunk_path},
-                        Bucket=self.get_cloud_bucket().name,
-                        Key=self._init_path(final_path),
-                    )
-
-                    return
-
-                mpu = self.__initiate_multipart_upload(
-                    final_path, content_type=None, content_encoding=None
+            if len(chunk_list) == 1:
+                # A managed copy handles its own multipart upload, including aborts.
+                chunk_path = self._init_path(chunk_list[0].path)
+                self._perform_action_with_retry(
+                    self.get_cloud_conn().copy,
+                    CopySource={"Bucket": self.get_cloud_bucket().name, "Key": chunk_path},
+                    Bucket=self.get_cloud_bucket().name,
+                    Key=self._init_path(final_path),
                 )
+                return self._prepare_chunk_cleanup(uuid, chunk_list)
+
+            mpu = self.__initiate_multipart_upload(
+                final_path, content_type=None, content_encoding=None
+            )
+            try:
+                # Each PATCH has its own object. Its byte ranges start at zero even
+                # when the client supplied a nonzero offset within the layer.
                 updated_chunks = chain.from_iterable(
-                    [_CloudStorage._rechunk(c, self.maximum_chunk_size) for c in chunk_list]
+                    self._rechunk(chunk._replace(offset=0), self.maximum_chunk_size)
+                    for chunk in chunk_list
                 )
 
                 # [_PartUpload]
@@ -710,17 +710,61 @@ class _CloudStorage(BaseStorageV2):
                         ]
                     },
                 )
-            except (botocore.exceptions.ClientError, IOError) as ioe:
-                # Something bad happened, log it and then give up
-                msg = "Exception when attempting server-side assembly for: %s"
-                logger.exception(msg, final_path)
+            except (botocore.exceptions.ClientError, IOError):
+                logger.exception("Exception during server-side assembly for: %s", final_path)
                 mpu.abort()
-                raise ioe
+                raise
+
+            # Multiple copy ranges can refer to the same original staging object.
+            return self._prepare_chunk_cleanup(uuid, chunk_list)
 
         else:
             # We are going to turn all of the server side objects into a single file-like stream, and
             # pass that to stream_write to chunk and upload the final object.
             self._client_side_chunk_join(final_path, chunk_list)
+
+    def prepare_duplicate_cleanup(self, uuid, storage_metadata):
+        chunks = self._chunk_list_from_metadata(storage_metadata)
+        enqueue = self._prepare_chunk_cleanup(uuid, chunks)
+        if enqueue is None:
+            return super().prepare_duplicate_cleanup(uuid, storage_metadata)
+        return enqueue
+
+    def _prepare_chunk_cleanup(self, uuid, chunks):
+        """Defer deletion of each original staging object until the blob is committed."""
+        queue = self._context.chunk_cleanup_queue if self._context is not None else None
+        if queue is None:
+            return None
+
+        location = self._context.location
+
+        def enqueue():
+            with queue.batch_insert() as put:
+                for chunk in chunks:
+                    job = {"location": location, "uuid": uuid, "path": chunk.path}
+                    put(["upload", location, uuid], json.dumps(job))
+
+        return enqueue
+
+    def cleanup_queued_chunk(self, path):
+        """Delete just the generated staging key, never a prefix or permanent blob."""
+        if not isinstance(path, str) or not re.fullmatch(
+            r"uploads/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", path
+        ):
+            raise ValueError("Invalid queued upload path")
+
+        # Unlike remove(), a missing object must never trigger a directory listing.
+        try:
+            self._initialize_cloud_conn()
+            self.get_cloud_bucket().Object(self._init_path(path)).delete()
+        except botocore.exceptions.ClientError as exc:
+            # A 404 from the initial HeadBucket says nothing about the chunk.
+            code = exc.response["Error"]["Code"]
+            if exc.operation_name == "DeleteObject" and code in _MISSING_KEY_ERROR_CODES:
+                return
+            raise IOError(f"Queued cleanup failed during {exc.operation_name}: {code}") from exc
+        except botocore.exceptions.BotoCoreError as exc:
+            raise IOError("Could not delete queued upload chunk") from exc
 
     def cancel_chunked_upload(self, uuid, storage_metadata):
         self._initialize_cloud_conn()
