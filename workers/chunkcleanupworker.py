@@ -33,6 +33,13 @@ class ChunkCleanupWorker(QueueWorker):
             raise JobException(str(exc)) from exc
 
 
+def _cleanup_enabled():
+    """Run only where the registry can safely delete queued chunks."""
+    return not app.config.get("ACCOUNT_RECOVERY_MODE", False) and bool(
+        storage.chunk_cleanup_locations
+    )
+
+
 def create_gunicorn_worker():
     """
     follows the gunicorn application factory pattern, enabling
@@ -46,7 +53,7 @@ def create_gunicorn_worker():
         __name__,
         app,
         ChunkCleanupWorker(chunk_cleanup_queue, poll_period_seconds=POLL_PERIOD_SECONDS),
-        bool(storage.chunk_cleanup_locations),
+        _cleanup_enabled(),
     )
     return worker
 
@@ -54,13 +61,8 @@ def create_gunicorn_worker():
 if __name__ == "__main__":
     logging.config.fileConfig(logfile_path(debug=False), disable_existing_loggers=False)
 
-    if app.config.get("ACCOUNT_RECOVERY_MODE", False):
-        logger.debug("Quay running in account recovery mode")
-        while True:
-            time.sleep(100000)
-
-    if not storage.chunk_cleanup_locations:
-        logger.debug("No writable chunk cleanup locations; sleeping")
+    if not _cleanup_enabled():
+        logger.debug("Chunk cleanup disabled; sleeping")
         while True:
             time.sleep(10000)
 

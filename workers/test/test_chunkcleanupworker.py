@@ -14,6 +14,7 @@ from data.registry_model.blobuploader import (
     BlobDigestMismatchException,
     BlobUploadSettings,
     create_blob_upload,
+    retrieve_blob_upload_manager,
     upload_blob,
 )
 from data.registry_model.registry_oci_model import OCIModel
@@ -62,12 +63,15 @@ def store(backend):
 
 
 def test_duplicate_upload_cleanup(repository, store, backend, queue):
-    with upload_blob(repository, store, SETTINGS) as upload:
-        upload.upload_chunk(CONFIG, BytesIO(CONTENT[:3]))
-        upload.upload_chunk(CONFIG, BytesIO(CONTENT[3:]))
-        chunks = backend._chunk_list_from_metadata(upload.blob_upload.storage_metadata)
-        with patch.object(backend, "remove", side_effect=AssertionError("inline delete")):
-            blob = upload.commit_to_blob(CONFIG, DIGEST)
+    started = create_blob_upload(repository, store, SETTINGS)
+    started.upload_chunk(CONFIG, BytesIO(CONTENT[:3]))
+    assert queue.num_alive_jobs([]) == 0
+
+    upload = retrieve_blob_upload_manager(repository, started.blob_upload_id, store, SETTINGS)
+    upload.upload_chunk(CONFIG, BytesIO(CONTENT[3:]), start_offset=3)
+    chunks = backend._chunk_list_from_metadata(upload.blob_upload.storage_metadata)
+    with patch.object(backend, "remove", side_effect=AssertionError("inline delete")):
+        blob = upload.commit_to_blob(CONFIG, DIGEST)
 
     assert blob.digest == DIGEST
     assert len(chunks) == 2
@@ -97,28 +101,36 @@ def test_failed_enqueue_rolls_back_commit(repository, store, queue):
     upload.cancel_upload()
 
 
-def test_delete_retry(repository, store, backend, queue):
+@pytest.mark.parametrize(
+    "operation,code", [("DeleteObject", "InternalError"), ("HeadBucket", "404")]
+)
+def test_delete_retry(repository, store, backend, queue, operation, code):
     with upload_blob(repository, store, SETTINGS) as upload:
         upload.upload_chunk(CONFIG, BytesIO(CONTENT))
         chunk = backend._chunk_list_from_metadata(upload.blob_upload.storage_metadata)[0]
         upload.commit_to_blob(CONFIG, DIGEST)
 
     worker = ChunkCleanupWorker(queue)
-    client = backend.get_cloud_bucket().meta.client
-    error = ClientError({"Error": {"Code": "InternalError"}}, "DeleteObject")
-    with patch.object(client, "delete_object", side_effect=error):
+    # A fresh worker must check the bucket before it can delete a chunk.
+    if operation == "HeadBucket":
+        backend._initialized = False
+    error = ClientError({"Error": {"Code": code}}, operation)
+    with patch("botocore.client.BaseClient._make_api_call", side_effect=error) as request:
         worker.poll_queue()
+        assert request.call_args.args[0] == operation
     assert backend.exists(chunk.path)
     assert queue.num_alive_jobs([]) == 1
     assert queue.get() is None
 
-    # A previous attempt may already have deleted the object before its response was lost.
-    backend.remove(chunk.path)
+    if operation == "DeleteObject":
+        # A previous attempt may have deleted the object before its response was lost.
+        backend.remove(chunk.path)
     QueueItem.update(available_after=datetime.datetime.utcnow()).where(
         QueueItem.queue_name.startswith("test_chunk_cleanup/")
     ).execute()
     worker.poll_queue()
     assert queue.num_alive_jobs([]) == 0
+    assert not backend.exists(chunk.path)
     assert backend.get_content(FINAL_PATH) == CONTENT
 
 
@@ -155,6 +167,9 @@ def test_worker_guards(store, backend, queue):
     with patch("workers.chunkcleanupworker.GunicornWorker") as factory:
         create_gunicorn_worker()
         assert factory.call_args.args[-1] is True
+        with patch.dict(registry_app.config, {"ACCOUNT_RECOVERY_MODE": True}):
+            create_gunicorn_worker()
+            assert factory.call_args.args[-1] is False
         store.readonly_mode = True
         create_gunicorn_worker()
         assert factory.call_args.args[-1] is False

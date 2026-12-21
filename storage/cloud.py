@@ -755,8 +755,11 @@ class _CloudStorage(BaseStorageV2):
             self._initialize_cloud_conn()
             self.get_cloud_bucket().Object(self._init_path(path)).delete()
         except botocore.exceptions.ClientError as exc:
-            if exc.response["Error"]["Code"] not in _MISSING_KEY_ERROR_CODES:
-                raise IOError("Could not delete queued upload chunk") from exc
+            # A 404 from the initial HeadBucket says nothing about the chunk.
+            code = exc.response["Error"]["Code"]
+            if exc.operation_name == "DeleteObject" and code in _MISSING_KEY_ERROR_CODES:
+                return
+            raise IOError(f"Queued cleanup failed during {exc.operation_name}: {code}") from exc
         except botocore.exceptions.BotoCoreError as exc:
             raise IOError("Could not delete queued upload chunk") from exc
 
