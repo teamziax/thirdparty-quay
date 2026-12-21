@@ -16,7 +16,7 @@ class ChunkCleanupWorker(QueueWorker):
     """
     Worker which cleans up chunks enqueued by the storage engine(s).
 
-    This is typically used to cleanup empty chunks which are no longer needed.
+    Handles Swift segments and temporary objects from duplicate S3 uploads.
     """
 
     def process_queue_item(self, job_details):
@@ -24,14 +24,13 @@ class ChunkCleanupWorker(QueueWorker):
         storage_location = job_details["location"]
         storage_path = job_details["path"]
 
-        if not storage.exists([storage_location], storage_path):
-            logger.debug("Chunk already deleted")
-            return
+        if storage_location not in storage.chunk_cleanup_locations:
+            raise JobException("No chunk cleanup driver for the queued location")
 
         try:
-            storage.remove([storage_location], storage_path)
-        except IOError:
-            raise JobException()
+            storage.cleanup_queued_chunk([storage_location], storage_path)
+        except (IOError, ValueError) as exc:
+            raise JobException(str(exc)) from exc
 
 
 def create_gunicorn_worker():
@@ -43,15 +42,11 @@ def create_gunicorn_worker():
 
     utilizing this method will enforce a 1:1 quay worker to gunicorn worker ratio.
     """
-    engines = set(
-        [config[0] for config in list(app.config.get("DISTRIBUTED_STORAGE_CONFIG", {}).values())]
-    )
-    feature_flag = "SwiftStorage" in engines
     worker = GunicornWorker(
         __name__,
         app,
         ChunkCleanupWorker(chunk_cleanup_queue, poll_period_seconds=POLL_PERIOD_SECONDS),
-        feature_flag,
+        bool(storage.chunk_cleanup_locations),
     )
     return worker
 
@@ -64,11 +59,8 @@ if __name__ == "__main__":
         while True:
             time.sleep(100000)
 
-    engines = set(
-        [config[0] for config in list(app.config.get("DISTRIBUTED_STORAGE_CONFIG", {}).values())]
-    )
-    if "SwiftStorage" not in engines:
-        logger.debug("Swift storage not detected; sleeping")
+    if not storage.chunk_cleanup_locations:
+        logger.debug("No writable chunk cleanup locations; sleeping")
         while True:
             time.sleep(10000)
 

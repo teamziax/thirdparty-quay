@@ -301,7 +301,7 @@ class _BlobUploadManager(object):
             self._validate_digest(expected_digest)
 
         # Finalize the storage.
-        storage_already_existed = self._finalize_blob_storage(app_config)
+        enqueue_cleanup = self._finalize_blob_storage(app_config)
 
         # Convert the upload to a blob.
         computed_digest_str = digest_tools.sha256_digest_from_hashlib(self.blob_upload.sha_state)
@@ -312,6 +312,10 @@ class _BlobUploadManager(object):
             )
             if blob is None:
                 return None
+
+            # Never commit a duplicate without also recording its pending cleanup.
+            if enqueue_cleanup is not None:
+                enqueue_cleanup()
 
         self.committed_blob = blob
         return blob
@@ -338,7 +342,7 @@ class _BlobUploadManager(object):
         When an upload is successful, this ends the uploading process from the storage's
         perspective.
 
-        Returns True if the blob already existed.
+        Return any queue writes to perform inside the blob commit transaction.
         """
         computed_digest = digest_tools.sha256_digest_from_hashlib(self.blob_upload.sha_state)
         final_blob_location = digest_tools.content_path(computed_digest)
@@ -346,18 +350,14 @@ class _BlobUploadManager(object):
         # Close the database connection before we perform this operation, as it can take a while
         # and we shouldn't hold the connection during that time.
         with CloseForLongOperation(app_config):
-            # Only a verified duplicate can leave its staging keys for the sweeper.
+            # Move the storage into place, or if this was a re-upload, cancel it
             already_existed = self.storage.exists(
                 {self.blob_upload.location_name}, final_blob_location
             )
             if already_existed:
-                sweep_enabled = app_config.get("CLEAN_BLOB_UPLOAD_FOLDER", False)
-                if sweep_enabled and self.storage.can_defer_duplicate_cleanup(
-                    self.blob_upload.location_name
-                ):
-                    return True
-
-                self.storage.cancel_chunked_upload(
+                # It already existed, clean up our upload which served as proof that the
+                # uploader had the blob.
+                return self.storage.prepare_duplicate_cleanup(
                     {self.blob_upload.location_name},
                     self.blob_upload.upload_id,
                     self.blob_upload.storage_metadata,
@@ -378,4 +378,4 @@ class _BlobUploadManager(object):
                     f"took {time.time() - start_time} seconds"
                 )
 
-        return already_existed
+        return None

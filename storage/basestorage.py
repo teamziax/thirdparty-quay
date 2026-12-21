@@ -38,8 +38,7 @@ class StoragePaths(object):
 
 
 class BaseStorage(StoragePaths):
-    # Opt in only when the partial-upload sweeper covers every staging key.
-    defer_duplicate_cleanup = False
+    uses_chunk_cleanup_queue = False
 
     def __init__(self):
         # Set the IO buffer to 64kB
@@ -92,6 +91,15 @@ class BaseStorage(StoragePaths):
         raise NotImplementedError
 
     def remove(self, path):
+        raise NotImplementedError
+
+    def prepare_duplicate_cleanup(self, uuid, storage_metadata):
+        """Discard a duplicate now or return a callable that only writes to the database."""
+        self.cancel_chunked_upload(uuid, storage_metadata)
+        return None
+
+    def cleanup_queued_chunk(self, path):
+        """Remove a queued staging object. Missing objects are already clean."""
         raise NotImplementedError
 
     def get_checksum(self, path):

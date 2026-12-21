@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import io
+import json
 from collections import defaultdict
 
 import pytest
@@ -345,6 +346,11 @@ def test_cancel_chunked_upload():
 
     found = chunk_cleanup_queue.get()
     assert found is not None
+    path = json.loads(found["item"])["path"]
+    assert swift.exists(path)
+    swift.cleanup_queued_chunk(path)
+    swift.cleanup_queued_chunk(path)
+    assert not swift.exists(path)
 
 
 def test_empty_chunks_queued_for_deletion():

@@ -1,6 +1,8 @@
 import copy
+import json
 import logging
 import os
+import re
 import urllib
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
@@ -119,6 +121,8 @@ class StreamReadKeyAsFile(BufferedIOBase):
 
 
 class _CloudStorage(BaseStorageV2):
+    uses_chunk_cleanup_queue = True
+
     def __init__(
         self,
         context,
@@ -721,6 +725,40 @@ class _CloudStorage(BaseStorageV2):
             # We are going to turn all of the server side objects into a single file-like stream, and
             # pass that to stream_write to chunk and upload the final object.
             self._client_side_chunk_join(final_path, chunk_list)
+
+    def prepare_duplicate_cleanup(self, uuid, storage_metadata):
+        """Queue each temporary object independently when the duplicate is committed."""
+        queue = self._context.chunk_cleanup_queue if self._context is not None else None
+        if queue is None:
+            return super().prepare_duplicate_cleanup(uuid, storage_metadata)
+
+        location = self._context.location
+        chunks = self._chunk_list_from_metadata(storage_metadata)
+
+        def enqueue():
+            with queue.batch_insert() as put:
+                for chunk in chunks:
+                    job = {"location": location, "uuid": uuid, "path": chunk.path}
+                    put(["upload", location, uuid], json.dumps(job))
+
+        return enqueue
+
+    def cleanup_queued_chunk(self, path):
+        """Delete just the generated staging key, never a prefix or permanent blob."""
+        if not isinstance(path, str) or not re.fullmatch(
+            r"uploads/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", path
+        ):
+            raise ValueError("Invalid queued upload path")
+
+        # Unlike remove(), a missing object must never trigger a directory listing.
+        try:
+            self._initialize_cloud_conn()
+            self.get_cloud_bucket().Object(self._init_path(path)).delete()
+        except botocore.exceptions.ClientError as exc:
+            if exc.response["Error"]["Code"] not in _MISSING_KEY_ERROR_CODES:
+                raise IOError("Could not delete queued upload chunk") from exc
+        except botocore.exceptions.BotoCoreError as exc:
+            raise IOError("Could not delete queued upload chunk") from exc
 
     def cancel_chunked_upload(self, uuid, storage_metadata):
         self._initialize_cloud_conn()

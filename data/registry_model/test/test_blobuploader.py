@@ -4,7 +4,6 @@ import tarfile
 from contextlib import closing
 from io import BytesIO
 from test.fixtures import *
-from unittest.mock import patch
 
 import pytest
 
@@ -71,36 +70,6 @@ def test_basic_upload_blob(chunk_count, subchunk, registry_model):
 
     # Ensure the blob exists in storage and has the expected data.
     assert storage.get_content(["local_us"], blob.storage_path) == data
-
-
-@pytest.mark.parametrize("defer,sweep", [(True, True), (False, True), (True, False)])
-def test_duplicate_upload_cleanup(registry_model, defer, sweep):
-    repository = registry_model.lookup_repository("devtable", "complex")
-    driver = FakeStorage("local")
-    driver.defer_duplicate_cleanup = defer
-    storage = DistributedStorage({"local_us": driver}, ["local_us"])
-    settings = BlobUploadSettings("2M", 3600)
-    config = {"TESTING": True, "CLEAN_BLOB_UPLOAD_FOLDER": sweep}
-    data = b"already present"
-
-    with upload_blob(repository, storage, settings) as first:
-        first.upload_chunk(config, BytesIO(data))
-        original = first.commit_to_blob(config)
-
-    with upload_blob(repository, storage, settings) as duplicate:
-        duplicate.upload_chunk(config, BytesIO(data))
-        upload_id = duplicate.blob_upload_id
-        with patch.object(
-            driver, "cancel_chunked_upload", wraps=driver.cancel_chunked_upload
-        ) as cancel:
-            if defer and sweep:
-                cancel.side_effect = IOError("temporary deletion unavailable")
-            committed = duplicate.commit_to_blob(config)
-
-    assert committed.digest == original.digest
-    assert registry_model.lookup_blob_upload(repository, upload_id) is None
-    assert driver.exists(upload_id) == (defer and sweep)
-    assert driver.get_content(original.storage_path) == data
 
 
 def test_cancel_upload(registry_model):

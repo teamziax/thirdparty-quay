@@ -227,6 +227,16 @@ def test_cancel_chunked_upload(storage_engine, chunk_count):
         assert not storage_engine.exists(chunk.path)
 
 
+def test_duplicate_without_queue_cancels_immediately(storage_engine):
+    upload_id, metadata = storage_engine.initiate_chunked_upload()
+    _, metadata, error = storage_engine.stream_upload_chunk(
+        upload_id, 0, 3, BytesIO(b"abc"), metadata
+    )
+    assert error is None
+    assert storage_engine.prepare_duplicate_cleanup(upload_id, metadata) is None
+    assert not storage_engine.exists(metadata[_CHUNKS_KEY][0].path)
+
+
 def test_large_chunks_upload(storage_engine):
     # Make the max chunk size much smaller for testing.
     storage_engine.maximum_chunk_size = storage_engine.minimum_chunk_size * 2
