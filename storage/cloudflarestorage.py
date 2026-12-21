@@ -195,7 +195,7 @@ class R2CloudFlareStorage(RadosGWStorage):
                 self._initialize_cloud_conn()
                 self._client_side_chunk_join(final_path, chunks)
                 return
-        super().complete_chunked_upload(uuid, final_path, storage_metadata)
+        return super().complete_chunked_upload(uuid, final_path, storage_metadata)
 
     def get_direct_download_url(
         self, path, request_ip=None, expires_in=60, requires_cors=False, head=False, **kwargs

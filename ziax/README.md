@@ -110,13 +110,18 @@ Worker public key before enabling these redirects.
 The URL lasts at most 60 seconds. Legacy keys and layers larger than
 20 GiB stream through Quay. Pushes still use the standard registry protocol.
 
-For verified duplicate uploads, the S3 drivers add one job per temporary
-object to Quay's existing chunk cleanup queue in the blob transaction.
+After verifying a duplicate or completing a server-side copy, the S3
+drivers queue one cleanup job per staging object in the blob transaction.
+Splitting a staging object into multiple copy ranges adds no extra jobs.
+Client-side assembly and explicit cancellation retain their inline cleanup.
+
 Run `chunkcleanupworker` on a writable registry with the upload location
 configured. Monitor queue depth and retries, especially during upgrades.
-Drain pending jobs before rolling back to a Swift-only worker. Explicit
-cancellation still removes S3 chunks immediately. The periodic sweep
-continues to handle abandoned uploads independently.
+Drain pending jobs before rolling back to a Swift-only worker.
+`CLEAN_BLOB_UPLOAD_FOLDER` controls only the periodic sweep of old staging
+objects. Leave it enabled to catch orphaned objects. The queue tolerates
+objects already removed by the sweep. Expiry of tracked uploads and cleanup
+of incomplete multipart uploads run separately.
 
 Test uniform and uneven PATCH sizes against a disposable R2 bucket. R2
 requires equal non-final multipart sizes. Incompatible uploads stream back

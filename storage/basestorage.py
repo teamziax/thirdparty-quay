@@ -161,7 +161,8 @@ class BaseStorageV2(BaseStorage):
         """
         Complete the chunked upload and store the final results in the path indicated.
 
-        Returns nothing.
+        Return an optional callable for the registry to enqueue staging cleanup inside
+        the blob commit transaction. The callable must only write to the database.
         """
         raise NotImplementedError
 

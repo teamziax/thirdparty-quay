@@ -1,10 +1,12 @@
 import datetime
+from contextlib import nullcontext
 from io import BytesIO
 from unittest.mock import patch
 
 import boto3
 import pytest
 from botocore.exceptions import ClientError
+from freezegun import freeze_time
 from moto import mock_aws
 
 from app import app as registry_app
@@ -21,6 +23,7 @@ from data.registry_model.registry_oci_model import OCIModel
 from digest import digest_tools
 from storage import DistributedStorage, FakeStorage, S3Storage, StorageContext
 from test.fixtures import *
+from workers.blobuploadcleanupworker import blobuploadcleanupworker as sweep
 from workers.chunkcleanupworker import ChunkCleanupWorker, create_gunicorn_worker
 from workers.queueworker import JobException
 
@@ -88,17 +91,27 @@ def test_duplicate_upload_cleanup(repository, store, backend, queue):
     assert queue.num_alive_jobs([]) == 0
 
 
-def test_failed_enqueue_rolls_back_commit(repository, store, queue):
+@pytest.mark.parametrize("data", [CONTENT, b"new"], ids=["duplicate", "copy"])
+def test_failed_enqueue_rolls_back_commit(repository, store, backend, queue, data):
     upload = create_blob_upload(repository, store, SETTINGS)
-    upload.upload_chunk(CONFIG, BytesIO(CONTENT))
+    upload.upload_chunk(CONFIG, BytesIO(data))
+    chunk = backend._chunk_list_from_metadata(upload.blob_upload.storage_metadata)[0]
+    digest = digest_tools.sha256_digest(data)
     with patch.object(QueueItem, "insert_many", side_effect=RuntimeError("queue unavailable")):
         with pytest.raises(RuntimeError, match="queue unavailable"):
-            upload.commit_to_blob(CONFIG, DIGEST)
+            upload.commit_to_blob(CONFIG, digest)
 
     assert upload.committed_blob is None
-    assert OCIModel().lookup_blob_upload(repository, upload.blob_upload_id) is not None
     assert queue.num_alive_jobs([]) == 0
-    upload.cancel_upload()
+    assert backend.exists(chunk.path)
+    # The copy may already exist on storage. A retry should take the duplicate path.
+    retry = retrieve_blob_upload_manager(repository, upload.blob_upload_id, store, SETTINGS)
+    with patch.object(backend, "complete_chunked_upload", side_effect=AssertionError("recopy")):
+        blob = retry.commit_to_blob(CONFIG, digest)
+    assert queue.num_alive_jobs([]) == 1
+    ChunkCleanupWorker(queue).poll_queue()
+    assert not backend.exists(chunk.path)
+    assert backend.get_content(blob.storage_path) == data
 
 
 @pytest.mark.parametrize(
@@ -144,11 +157,71 @@ def test_digest_mismatch_and_cancel(repository, store, backend, queue):
     assert queue.num_alive_jobs([]) == 0
 
 
-def test_fresh_upload(repository, store, backend, queue):
+@pytest.mark.parametrize("sweep_enabled", [False, True])
+def test_copy_cleanup_with_folder_sweep(repository, store, backend, queue, sweep_enabled):
     data = b"new"
-    with upload_blob(repository, store, SETTINGS) as upload:
-        upload.upload_chunk(CONFIG, BytesIO(data))
+    with (
+        patch.dict(registry_app.config, {"CLEAN_BLOB_UPLOAD_FOLDER": sweep_enabled}),
+        patch.object(sweep, "storage", store),
+        patch.object(sweep, "GlobalLock", return_value=nullcontext()),
+        patch.object(sweep, "UseThenDisconnect", nullcontext),
+    ):
+        upload = create_blob_upload(repository, store, SETTINGS)
+        # Make only the source object old enough for the folder sweep.
+        old = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=3)
+        with freeze_time(old):
+            upload.upload_chunk(CONFIG, BytesIO(data))
+        chunk = backend._chunk_list_from_metadata(upload.blob_upload.storage_metadata)[0]
         blob = upload.commit_to_blob(CONFIG, digest_tools.sha256_digest(data))
+        assert backend.exists(chunk.path)
+        assert queue.num_alive_jobs([]) == 1
+
+        with upload_blob(repository, store, SETTINGS) as active:
+            active.upload_chunk(CONFIG, BytesIO(b"still uploading"))
+            live = backend._chunk_list_from_metadata(active.blob_upload.storage_metadata)[0]
+            sweep.BlobUploadCleanupWorker()._try_cleanup_uploads()
+            assert backend.exists(chunk.path) == (not sweep_enabled)
+            ChunkCleanupWorker(queue).poll_queue()
+            assert backend.exists(live.path)
+
+    assert not backend.exists(chunk.path)
+    assert backend.get_content(blob.storage_path) == data
+    assert queue.num_alive_jobs([]) == 0
+
+
+@pytest.mark.parametrize("multipart", [False, True], ids=["copy", "multipart"])
+def test_copy_failure_then_retry(repository, store, backend, queue, multipart):
+    settings = BlobUploadSettings("16M", 3600)
+    upload = create_blob_upload(repository, store, settings)
+    if multipart:
+        # Two copy ranges from the first object still require only one cleanup job.
+        backend.maximum_chunk_size = backend.minimum_chunk_size
+        parts = [b"a" * (2 * backend.maximum_chunk_size), b"tail"]
+        client = backend.get_cloud_bucket().meta.client
+        operation = "complete_multipart_upload"
+    else:
+        parts = [b"new"]
+        client = backend.get_cloud_conn()
+        operation = "copy"
+    for part in parts:
+        upload.upload_chunk(CONFIG, BytesIO(part), start_offset=upload.blob_upload.byte_count)
+    data = b"".join(parts)
+    chunks = backend._chunk_list_from_metadata(upload.blob_upload.storage_metadata)
+    digest = digest_tools.sha256_digest(data)
+    with patch.object(client, operation, side_effect=IOError("copy failed")):
+        with pytest.raises(IOError, match="copy failed"):
+            upload.commit_to_blob(CONFIG, digest)
+
+    assert not backend.exists(digest_tools.content_path(digest))
+    assert all(backend.exists(chunk.path) for chunk in chunks)
+    bucket = backend.get_cloud_bucket()
+    assert not list(bucket.multipart_uploads.all())
+    assert queue.num_alive_jobs([]) == 0
+    retry = retrieve_blob_upload_manager(repository, upload.blob_upload_id, store, settings)
+    blob = retry.commit_to_blob(CONFIG, digest)
+    assert queue.num_alive_jobs([]) == len(chunks)
+    ChunkCleanupWorker(queue).poll_queue()
+    assert not any(backend.exists(chunk.path) for chunk in chunks)
     assert backend.get_content(blob.storage_path) == data
     assert queue.num_alive_jobs([]) == 0
 

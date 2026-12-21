@@ -665,29 +665,22 @@ class _CloudStorage(BaseStorageV2):
                     break
 
         if server_side_assembly:
-            # Awesome, we can do this completely server side, now we have to start a new multipart
-            # upload and use copy_part_from_key to set all of the chunks.
             logger.debug("Performing server side assembly of multi-part upload for: %s", final_path)
-            try:
-                if len(chunk_list) == 1:
-                    # If there is only one chunk, we can simply copy the object to the final path
-                    # this is a managed copy which is faster than the sequential
-                    # copy of 5GB (for S3) chunks in the next block
-
-                    chunk_path = self._init_path(chunk_list[0].path)
-
-                    self._perform_action_with_retry(
-                        self.get_cloud_conn().copy,
-                        CopySource={"Bucket": self.get_cloud_bucket().name, "Key": chunk_path},
-                        Bucket=self.get_cloud_bucket().name,
-                        Key=self._init_path(final_path),
-                    )
-
-                    return
-
-                mpu = self.__initiate_multipart_upload(
-                    final_path, content_type=None, content_encoding=None
+            if len(chunk_list) == 1:
+                # A managed copy handles its own multipart upload, including aborts.
+                chunk_path = self._init_path(chunk_list[0].path)
+                self._perform_action_with_retry(
+                    self.get_cloud_conn().copy,
+                    CopySource={"Bucket": self.get_cloud_bucket().name, "Key": chunk_path},
+                    Bucket=self.get_cloud_bucket().name,
+                    Key=self._init_path(final_path),
                 )
+                return self._prepare_chunk_cleanup(uuid, chunk_list)
+
+            mpu = self.__initiate_multipart_upload(
+                final_path, content_type=None, content_encoding=None
+            )
+            try:
                 # Each PATCH has its own object. Its byte ranges start at zero even
                 # when the client supplied a nonzero offset within the layer.
                 updated_chunks = chain.from_iterable(
@@ -717,12 +710,13 @@ class _CloudStorage(BaseStorageV2):
                         ]
                     },
                 )
-            except (botocore.exceptions.ClientError, IOError) as ioe:
-                # Something bad happened, log it and then give up
-                msg = "Exception when attempting server-side assembly for: %s"
-                logger.exception(msg, final_path)
+            except (botocore.exceptions.ClientError, IOError):
+                logger.exception("Exception during server-side assembly for: %s", final_path)
                 mpu.abort()
-                raise ioe
+                raise
+
+            # Multiple copy ranges can refer to the same original staging object.
+            return self._prepare_chunk_cleanup(uuid, chunk_list)
 
         else:
             # We are going to turn all of the server side objects into a single file-like stream, and
@@ -730,13 +724,19 @@ class _CloudStorage(BaseStorageV2):
             self._client_side_chunk_join(final_path, chunk_list)
 
     def prepare_duplicate_cleanup(self, uuid, storage_metadata):
-        """Queue each temporary object independently when the duplicate is committed."""
+        chunks = self._chunk_list_from_metadata(storage_metadata)
+        enqueue = self._prepare_chunk_cleanup(uuid, chunks)
+        if enqueue is None:
+            return super().prepare_duplicate_cleanup(uuid, storage_metadata)
+        return enqueue
+
+    def _prepare_chunk_cleanup(self, uuid, chunks):
+        """Defer deletion of each original staging object until the blob is committed."""
         queue = self._context.chunk_cleanup_queue if self._context is not None else None
         if queue is None:
-            return super().prepare_duplicate_cleanup(uuid, storage_metadata)
+            return None
 
         location = self._context.location
-        chunks = self._chunk_list_from_metadata(storage_metadata)
 
         def enqueue():
             with queue.batch_insert() as put:

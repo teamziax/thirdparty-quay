@@ -16,7 +16,7 @@ class ChunkCleanupWorker(QueueWorker):
     """
     Worker which cleans up chunks enqueued by the storage engine(s).
 
-    Handles Swift segments and temporary objects from duplicate S3 uploads.
+    Handles Swift segments and temporary objects from committed S3 uploads.
     """
 
     def process_queue_item(self, job_details):

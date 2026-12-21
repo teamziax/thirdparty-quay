@@ -313,7 +313,7 @@ class _BlobUploadManager(object):
             if blob is None:
                 return None
 
-            # Never commit a duplicate without also recording its pending cleanup.
+            # Make cleanup visible to the worker only when the blob commit succeeds.
             if enqueue_cleanup is not None:
                 enqueue_cleanup()
 
@@ -366,7 +366,7 @@ class _BlobUploadManager(object):
                 # We were the first ones to upload this image (at least to this location)
                 # Let's copy it into place
                 start_time = time.time()
-                self.storage.complete_chunked_upload(
+                enqueue_cleanup = self.storage.complete_chunked_upload(
                     {self.blob_upload.location_name},
                     self.blob_upload.upload_id,
                     final_blob_location,
@@ -377,5 +377,4 @@ class _BlobUploadManager(object):
                     f"{self.blob_upload.upload_id} with digest {computed_digest} "
                     f"took {time.time() - start_time} seconds"
                 )
-
-        return None
+                return enqueue_cleanup

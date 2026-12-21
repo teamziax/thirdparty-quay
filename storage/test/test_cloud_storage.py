@@ -192,9 +192,10 @@ def test_chunk_upload(storage_engine, chunk_count, force_client_side):
         assert len(metadata[_CHUNKS_KEY]) == index + 1
 
     # Complete the chunked upload.
-    storage_engine.complete_chunked_upload(
+    enqueue = storage_engine.complete_chunked_upload(
         upload_id, "some/chunked/path", metadata, force_client_side=force_client_side
     )
+    assert enqueue is None
 
     # Ensure the file contents are valid.
     if chunk_count != 0:

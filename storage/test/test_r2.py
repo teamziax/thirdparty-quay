@@ -1,4 +1,5 @@
 import base64
+from contextlib import nullcontext
 from io import BytesIO
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
@@ -32,7 +33,7 @@ def settings():
     }
 
 
-def backend(settings, signing_key):
+def backend(settings, signing_key, queue=None):
     pem = signing_key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -40,7 +41,7 @@ def backend(settings, signing_key):
     )
     provider = Mock()
     provider.get_volume_file.return_value = BytesIO(pem)
-    driver = get_storage_driver("rgw", None, provider, None, ["CloudFlareStorage", settings])
+    driver = get_storage_driver("rgw", queue, provider, None, ["CloudFlareStorage", settings])
     provider.get_volume_file.assert_called_once_with("quay-blobs.pem", mode="rb")
     return driver
 
@@ -142,7 +143,10 @@ def test_chunked_upload_and_delete(settings, signing_key, monkeypatch, sizes, re
     monkeypatch.setenv("S3_IGNORE_SUBDOMAIN_BUCKETNAME", "true")
     with mock_aws():
         boto3.client("s3", region_name="us-east-1").create_bucket(Bucket=settings["s3_bucket"])
-        driver = backend(settings, signing_key)
+        queue = Mock()
+        put = Mock()
+        queue.batch_insert.return_value = nullcontext(put)
+        driver = backend(settings, signing_key, queue)
         upload_id, metadata = driver.initiate_chunked_upload()
         parts = []
         for index, length in enumerate(sizes):
@@ -155,11 +159,16 @@ def test_chunked_upload_and_delete(settings, signing_key, monkeypatch, sizes, re
             assert error is None
         path = "sha256/aa/" + "a" * 64
         with patch.object(driver, "stream_write", wraps=driver.stream_write) as stream_write:
-            driver.complete_chunked_upload(upload_id, path, metadata)
+            enqueue = driver.complete_chunked_upload(upload_id, path, metadata)
             assert stream_write.called is reassemble
+        queue.batch_insert.assert_not_called()
         if reassemble:
+            assert enqueue is None
             for chunk in driver._chunk_list_from_metadata(metadata):
                 assert not driver.exists(chunk.path)
+        else:
+            enqueue()
+            assert put.call_count == len(sizes)
         assert driver.get_content(path) == b"".join(parts)
         driver.remove(path)
         assert not driver.exists(path)
