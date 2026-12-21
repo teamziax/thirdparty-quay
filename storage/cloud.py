@@ -688,8 +688,11 @@ class _CloudStorage(BaseStorageV2):
                 mpu = self.__initiate_multipart_upload(
                     final_path, content_type=None, content_encoding=None
                 )
+                # Each PATCH has its own object. Its byte ranges start at zero even
+                # when the client supplied a nonzero offset within the layer.
                 updated_chunks = chain.from_iterable(
-                    [_CloudStorage._rechunk(c, self.maximum_chunk_size) for c in chunk_list]
+                    self._rechunk(chunk._replace(offset=0), self.maximum_chunk_size)
+                    for chunk in chunk_list
                 )
 
                 # [_PartUpload]

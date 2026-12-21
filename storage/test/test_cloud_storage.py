@@ -237,6 +237,21 @@ def test_duplicate_without_queue_cancels_immediately(storage_engine):
     assert not storage_engine.exists(metadata[_CHUNKS_KEY][0].path)
 
 
+def test_copy_ranges_start_at_zero_for_each_staging_object(storage_engine):
+    upload_id, metadata = storage_engine.initiate_chunked_upload()
+    first = b"a" * storage_engine.minimum_chunk_size
+    last = b"tail"
+    for offset, data in [(0, first), (len(first), last)]:
+        written, metadata, error = storage_engine.stream_upload_chunk(
+            upload_id, offset, len(data), BytesIO(data), metadata
+        )
+        assert error is None
+        assert written == len(data)
+
+    storage_engine.complete_chunked_upload(upload_id, "some/chunked/path", metadata)
+    assert storage_engine.get_content("some/chunked/path") == first + last
+
+
 def test_large_chunks_upload(storage_engine):
     # Make the max chunk size much smaller for testing.
     storage_engine.maximum_chunk_size = storage_engine.minimum_chunk_size * 2
