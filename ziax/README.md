@@ -17,21 +17,25 @@ The metrics pusher (`util/metrics/prometheus.py`) sends every push through one u
 
 ## How it is built
 
-By hand, at each Quay bump: `build.sh`, run on a machine with Docker, builds the image, tests it and publishes it. It
-built on TeamCity's *Third-Party / Quay* for every push to a `ziax/*` branch until December 2026, when that project was
-retired. `source.env` pins what it builds on:
+On Tekton, in vin1-game1's `ziax-ci` (cluster-configuration's `components/tekton`): a pull request into a
+`ziax/<version>` branch builds and tests the image, and a push to one also publishes it. The pipeline is on `master`,
+the default branch, in `.tekton/ziax-quay-*.yaml` and `.tekton/pipelines/ziax-quay-image.yaml`, since
+Pipelines-as-Code reads every definition from there. It runs this branch's `stage.sh`, `check-base.sh` and `smoke.sh`,
+and takes `BASE_IMAGE` and `IMAGE` from this branch's `source.env`. `build.sh` runs the same three scripts by hand with
+a container engine (*Building and publishing by hand*). TeamCity's *Third-Party / Quay* built it until December 2026,
+when that project was retired. `source.env` pins what it builds on:
 
 - `BASE_IMAGE`: upstream's `quay.io/projectquay/quay:3.18.4` for linux/amd64, by digest.
 - `BASE_COMMIT`: the commit that image was built from. The published 3.18.4 image includes backports after the tag. On 18 December 2026, all 75 of the differing files found in the image matched one release-branch commit, `028f7fa9`. `find-base-commit.sh` finds it (see *Upgrading Quay*).
 
-`build.sh`:
+Each build:
 
-1. Checks that the commit being built descends from `BASE_COMMIT`.
-2. Lists what the commit changes since then. `ziax/` and tests are not part of the image. Only changed Python modules and Jinja templates can be carried, and not under `config-tool/`, `web/` or `static/`, which upstream's build compiles or bundles. Anything else fails the build, because it needs a full build of upstream's Containerfile.
-3. Checks that `BASE_IMAGE` holds `BASE_COMMIT`'s version of each of those files.
+1. Checks that the commit being built descends from `BASE_COMMIT` (`stage.sh`).
+2. Lists what the commit changes since then (`stage.sh`). `ziax/` and tests are not part of the image. Only changed Python modules and Jinja templates can be carried, and not under `config-tool/`, `web/` or `static/`, which upstream's build compiles or bundles. Anything else fails the build, because it needs a full build of upstream's Containerfile.
+3. Checks that `BASE_IMAGE` holds `BASE_COMMIT`'s version of each of those files (`check-base.sh`, run in it).
 4. Writes each file's content into the base image's file (`Containerfile`), so every owner and mode bit stays as upstream set it. OpenShift runs Quay as an arbitrary user in group 0, which relies on the group-write bits on `conf/`.
-5. Smoke-tests the image as such a user. It renders Quay's nginx configuration with the image's own generator, as the image does at boot, runs `nginx -t`, and checks that the blob location gets `client_body_buffer_size` exactly when `config.yaml` sets it.
-6. With `PUSH=true`, publishes the image as `quay.io/ziax/quay:<BASE_VERSION>-<first 12 hex of the commit>`, a single OCI manifest pushed with skopeo, and prints its digest. A tag is published once and never pushed over: the Subscription pins the digest, and quay.io garbage-collects a digest that no tag names. If the tag already holds this commit over this base, it reports its digest and succeeds.
+5. Smoke-tests the image as such a user (`smoke.sh`, run in it). It renders Quay's nginx configuration with the image's own generator, as the image does at boot, runs `nginx -t`, and checks that the blob location gets `client_body_buffer_size` exactly when `config.yaml` sets it.
+6. On a push, or with `build.sh`'s `PUSH=true`, publishes the image as `quay.io/ziax/quay:<BASE_VERSION>-<first 12 hex of the commit>`, a single OCI manifest pushed with skopeo, and prints its digest. A tag is published once and never pushed over: the Subscription pins the digest, and quay.io garbage-collects a digest that no tag names. If the tag already holds this commit over this base, it reports its digest and succeeds.
 
 man1-prod1 moves to a new image only when cluster-configuration's Subscription names its digest.
 
@@ -61,19 +65,19 @@ The login is the quay.io robot with write on `quay.io/ziax/quay` that TeamCity's
 quay.io, organization `ziax`, *Robot Accounts*, where an administrator of the organization can read its name and token,
 or regenerate the token. The last line `build.sh` prints names the digest to put in `RELATED_IMAGE_COMPONENT_QUAY`.
 
-**Why not CI.** Neither CI system Ziax runs fits this repository. `build.sh` starts containers (step 3 runs the base
-image, step 5 the built one), which the Tekton build pods on vin1-game1 can't: they build images with buildah, but
-have no container runtime. And Pipelines-as-Code takes every pipeline definition from the default branch, `master`,
-upstream's, whose `.tekton/` holds upstream's Konflux pipelines, while the image is built from `ziax/<version>`. A Quay
-bump comes every few months, and the build takes a few minutes by hand.
+**How Tekton runs it.** The build pods on vin1-game1 have buildah but no container runtime, so buildah runs
+`check-base.sh` and `smoke.sh` in containers of its own, as it runs a `RUN` step, with the smoke test's user 12345 in
+group 0, inside the range buildah maps. The run publishes with `quay-io-quay-push`, a quay.io robot that may write to
+`ziax/quay` alone. A run for a commit whose `ziax/` has no `stage.sh` fails at its first step; build that one with
+`build.sh`.
 
 ## Changing it
 
-- **Another change.** Commit it to a branch named `ziax/3.18.4-<topic>`, publish it by hand (*Building and publishing by hand*) if it is to be tried on a cluster, then merge it into `ziax/3.18.4`. Put the digest `build.sh` prints for the merged commit into `RELATED_IMAGE_COMPONENT_QUAY` in cluster-configuration.
+- **Another change.** Commit it to a branch named `ziax/3.18.4-<topic>` and open a pull request into `ziax/3.18.4`, whose run builds and tests it. To try it on a cluster first, publish it by hand (*Building and publishing by hand*). Merging it publishes the merge commit's image. Put the digest that run reports (its `image` result, or the last line of its log) into `RELATED_IMAGE_COMPONENT_QUAY` in cluster-configuration.
 - **Upgrading Quay.** The operator migrates the database only when its own version changes, and it migrates with whatever image the override names. With the override still in place, an operator upgrade would run the old release's migrations, record the new version, and never run the new ones. So, in this order:
   1. In cluster-configuration, remove `RELATED_IMAGE_COMPONENT_QUAY` from the Subscription, so the operator goes back to upstream's image of its own version.
   2. Approve the operator's upgrade, which runs the new release's migrations with upstream's image.
-  3. Find the commit the new upstream image was built from: `ziax/find-base-commit.sh quay.io/projectquay/quay@sha256:<new digest> upstream/redhat-<x.y> v<new version>`, after fetching upstream's branch and tags. Branch `ziax/<new version>` from it, carry this branch's commits over, and set the `BASE_` values. Publish its image by hand (*Building and publishing by hand*), then put its digest back in the Subscription.
+  3. Find the commit the new upstream image was built from: `ziax/find-base-commit.sh quay.io/projectquay/quay@sha256:<new digest> upstream/redhat-<x.y> v<new version>`, after fetching upstream's branch and tags. Branch `ziax/<new version>` from it, carry this branch's commits over, and set the `BASE_` values. Pushing the branch publishes its image (*How it is built*). Then put that image's digest back in the Subscription.
 
 ## Private R2 storage and signed layer redirects
 
