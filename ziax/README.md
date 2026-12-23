@@ -10,6 +10,11 @@ The upload fix carried from our 3.18.1 branch adds `BLOB_UPLOAD_CLIENT_BODY_BUFF
 - **Tested.** This image with `4m`, behind a simulated 77 ms link capped at 14 MB/s, took HTTP/2 uploads from 0.82 MB/s to 13.13 MB/s, the same as HTTP/1.1 (13.11 MB/s). Each upload in flight holds up to that much nginx memory.
 - **Upstream.** The same change, with tests, is on `bruce/blob-upload-client-body-buffer-size`, based on master and following upstream's #7714 (`BLOB_UPLOAD_CLIENT_BODY_TIMEOUT`), for an upstream pull request.
 
+The metrics pusher (`util/metrics/prometheus.py`) sends every push through one urllib opener, instead of the new one that prometheus_client's default handler builds per push.
+
+- **Why.** In the idle gevent processes, the four gunicorn masters and the secscan and blobstream workers, the per-push openers leaked: about 14 MiB a day per process, linear, from the day each pod started. Each opener and its handlers form a reference cycle, and on Python 3.12 the cycle holds an SSLContext loaded with the CA bundle. Now and then a collection runs mid-push, while the opener is still in use, and moves it to the oldest generation, which those processes never collect (0 full collections in 4 days). The busy registry and web workers did collect it and stayed flat. On 2026-12-23 a quay-app pod reached its 8 GiB limit after 5 days and was OOMKilled during a push.
+- **Tested.** This image's own pusher, run under gevent at one push per 2 ms, so that 20,160 pushes stand for a week: RSS rose 10.8 MiB per simulated day, and stuck objects in the oldest generation grew to 6,000. With the shared opener, RSS levels off at 211.6 MiB from the second simulated day, with no objects stuck. `util/metrics/test/test_prometheus.py` checks that pushes reach the gateway without building an opener.
+
 ## How it is built
 
 By hand, at each Quay bump: `build.sh`, run on a machine with Docker, builds the image, tests it and publishes it. It
