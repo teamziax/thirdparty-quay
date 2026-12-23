@@ -1,0 +1,54 @@
+# Ziax's Quay image on a push to a ziax/<version> branch, such as ziax/3.18.4: built, tested and published once as
+# IMAGE:<version>-<first 12 hex of the commit> (pipelines/ziax-quay-image.yaml; IMAGE is the branch's ziax/source.env).
+# Not a topic branch (ziax/3.18.4-<topic>), whose pull request builds and tests it, nor master, which follows upstream.
+# Pipelines-as-Code reads this from master, the default branch, whatever branch the push is to.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: ziax-quay-push
+  annotations:
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      event == "push" && target_branch.matches("^ziax/[0-9]+[.][0-9]+[.][0-9]+$")
+    pipelinesascode.tekton.dev/pipeline: ".tekton/pipelines/ziax-quay-image.yaml"
+    pipelinesascode.tekton.dev/max-keep-runs: "10"
+    # What ziax-ci's queue counts for this run: its one pod's steps, stage, build and publish (CPU and memory requests,
+    # and ephemeral-storage limits).
+    kueue.konflux-ci.dev/requests-cpu: 1300m
+    kueue.konflux-ci.dev/requests-memory: 2816Mi
+    kueue.konflux-ci.dev/requests-ephemeral-storage: 8320Mi
+spec:
+  pipelineRef:
+    name: ziax-quay-image
+  params:
+    - name: repo-url
+      value: "{{ repo_url }}"
+    - name: revision
+      value: "{{ revision }}"
+    - name: push
+      value: "true"
+  timeouts:
+    pipeline: 45m
+  taskRunTemplate:
+    serviceAccountName: build
+  taskRunSpecs:
+    - pipelineTaskName: image
+      # buildah in a user namespace of its own at 1000:1000, as every image build on vin1 runs it.
+      podTemplate:
+        hostUsers: false
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          fsGroup: 1000
+          fsGroupChangePolicy: OnRootMismatch
+  workspaces:
+    - name: source
+      emptyDir: {}
+    # The run's Pipelines-as-Code git credentials, which read this repository.
+    - name: basic-auth
+      secret:
+        secretName: "{{ git_auth_secret }}"
+    # A login that may push to quay.io/ziax/quay alone (cluster-configuration's
+    # components/tekton/production/vin1-game1/ziax-ci.yaml). Push runs alone may mount it (ci-push-only).
+    - name: dockerconfig
+      secret:
+        secretName: quay-io-quay-push

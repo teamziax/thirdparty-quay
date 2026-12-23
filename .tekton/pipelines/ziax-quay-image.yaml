@@ -1,0 +1,283 @@
+# Ziax's Quay image, on Tekton in vin1-game1's ziax-ci namespace (teamziax/cluster-configuration's components/tekton):
+# the upstream Quay image with a ziax/<version> commit's changed Python modules and Jinja templates written over it, as
+# that branch's ziax/README.md describes. The work is the branch's own ziax/stage.sh, check-base.sh and smoke.sh, which
+# its ziax/build.sh also runs by hand, so this definition stays the same from one Quay version to the next. What it
+# builds and where it goes (BASE_IMAGE, IMAGE) come from the branch's ziax/source.env.
+#
+# One pod, since ziax-ci has no volume that pods could share:
+#   - stage: checks the commit out with its history, blobs fetched as they are read, and stages it (stage.sh). A branch
+#     from before stage.sh existed fails here.
+#   - build: buildah, in a user namespace of its own, as the cluster's buildah Task runs it. It checks BASE_IMAGE
+#     (check-base.sh, run in it), builds ziax/Containerfile, smoke-tests the image as an arbitrary user in group 0
+#     (smoke.sh, run in it), and writes it out as an OCI layout. buildah runs both scripts in containers of its own, as
+#     it runs a RUN step, since the pod has no container runtime.
+#   - publish: on a push, skopeo copies the layout to IMAGE:<BASE_VERSION>-<first 12 hex of the commit> once. A tag
+#     that already exists is never pushed over: it must already hold this commit over this base. Otherwise it reports
+#     the layout's digest and pushes nothing.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: ziax-quay-image
+spec:
+  params:
+    - name: repo-url
+    - name: revision
+    - name: push
+      default: "false"
+      description: '"true" publishes; anything else only builds and tests.'
+  workspaces:
+    - name: source
+    - name: basic-auth
+    - name: dockerconfig
+      optional: true
+      description: A login that may push to IMAGE, bound by push runs alone.
+  results:
+    - name: image
+      description: The image as IMAGE:<tag>@<digest>, pushed or not.
+      value: $(tasks.image.results.IMAGE_URL)
+  tasks:
+    - name: image
+      timeout: 30m
+      params:
+        - name: URL
+          value: $(params.repo-url)
+        - name: REVISION
+          value: $(params.revision)
+        - name: PUSH
+          value: $(params.push)
+      workspaces:
+        - name: source
+          workspace: source
+        - name: basic-auth
+          workspace: basic-auth
+        - name: dockerconfig
+          workspace: dockerconfig
+      taskSpec:
+        params:
+          - name: URL
+          - name: REVISION
+          - name: PUSH
+        workspaces:
+          - name: source
+          - name: basic-auth
+            optional: true
+          - name: dockerconfig
+            optional: true
+        results:
+          - name: IMAGE_URL
+        volumes:
+          - name: storage
+            emptyDir: {}
+        steps:
+          - name: stage
+            image: quay.io/buildah/stable:v1.46.1-immutable@sha256:12132e724a8a5c7e6970c3fced03f3db6c8077d9afa08803df274df4cf3de846
+            workingDir: $(workspaces.source.path)
+            env:
+              - name: URL
+                value: $(params.URL)
+              - name: REVISION
+                value: $(params.REVISION)
+              - name: AUTH_BOUND
+                value: $(workspaces.basic-auth.bound)
+              - name: AUTH_PATH
+                value: $(workspaces.basic-auth.path)
+              - name: HOME
+                value: /tekton/home
+              - name: GIT_TERMINAL_PROMPT
+                value: "0"
+              - name: GIT_ALLOW_PROTOCOL
+                value: https
+            # Measured on 2026-12-23: the history without blobs is 24MB, the checkout 54MB, a second each.
+            computeResources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+                ephemeral-storage: 1Gi
+              limits:
+                cpu: "1"
+                memory: 512Mi
+                ephemeral-storage: 2Gi
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              if [ "$AUTH_BOUND" = "true" ]; then
+                cp "$AUTH_PATH/.git-credentials" "$HOME/.git-credentials"
+                cp "$AUTH_PATH/.gitconfig" "$HOME/.gitconfig"
+                chmod 600 "$HOME/.git-credentials"
+              fi
+              git config --global advice.detachedHead false
+              git config --global init.defaultBranch checkout
+              git config --global --add safe.directory '*'
+              find . -mindepth 1 -delete
+              mkdir repo work
+              git -C repo init -q
+              git -C repo remote add origin "$URL"
+              # The whole history, which stage.sh needs back to BASE_COMMIT, with each blob fetched when read.
+              git -C repo fetch -q --filter=blob:none origin "$REVISION"
+              git -C repo checkout -q FETCH_HEAD
+              fork_commit="$(git -C repo rev-parse HEAD)"
+              echo "Checked out $fork_commit"
+              [ -x repo/ziax/stage.sh ] || {
+                echo "This commit has no ziax/stage.sh, so it predates the Tekton build: build it with ziax/build.sh" >&2
+                exit 1
+              }
+              # The credentials stay until stage.sh has read the base's version of each file it stages.
+              FORK_COMMIT="$fork_commit" repo/ziax/stage.sh work
+              rm -f "$HOME/.git-credentials"
+
+              # shellcheck source=/dev/null
+              . repo/ziax/source.env
+              {
+                printf 'BASE_IMAGE=%q\n' "$BASE_IMAGE"
+                printf 'BASE_COMMIT=%q\n' "$BASE_COMMIT"
+                printf 'SOURCE_URL=%q\n' "$SOURCE_URL"
+                printf 'IMAGE=%q\n' "$IMAGE"
+                printf 'FORK_COMMIT=%q\n' "$fork_commit"
+                printf 'TAG=%q\n' "$BASE_VERSION-${fork_commit:0:12}"
+              } > work/build.env
+              cat work/build.env
+          - name: build
+            image: quay.io/buildah/stable:v1.46.1-immutable@sha256:12132e724a8a5c7e6970c3fced03f3db6c8077d9afa08803df274df4cf3de846
+            workingDir: $(workspaces.source.path)
+            env:
+              - name: HOME
+                value: /home/build
+              - name: CONTAINERS_STORAGE_CONF
+                value: /home/build/storage.conf
+              - name: CONTAINERS_REGISTRIES_CONF
+                value: /home/build/registries.conf
+              # buildah's scratch space must be on the storage emptyDir: overlayfs refuses an upper directory on the
+              # container's own overlay root.
+              - name: TMPDIR
+                value: /home/build/.local/share/containers/tmp
+              - name: BUILDAH_ISOLATION
+                value: chroot
+              # An arbitrary user for the smoke test, in group 0 as OpenShift runs Quay, and inside the range buildah
+              # maps from /etc/subuid (1 to 65535), which OpenShift's own UIDs are not.
+              - name: SMOKE_UID
+                value: "12345"
+            securityContext:
+              runAsUser: 1000
+              runAsGroup: 1000
+              allowPrivilegeEscalation: true
+              capabilities:
+                add: [SETUID, SETGID]
+            # The base is 310MB of layers, about 1GB unpacked, and the image adds one small layer. The OCI layout, a
+            # copy of every layer, goes to the workspace for the publish step.
+            computeResources:
+              requests:
+                cpu: "1"
+                memory: 2Gi
+                ephemeral-storage: 3Gi
+              limits:
+                cpu: "2"
+                memory: 2Gi
+                ephemeral-storage: 6Gi
+            volumeMounts:
+              - name: storage
+                mountPath: /home/build/.local/share/containers
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              # shellcheck source=/dev/null
+              . work/build.env
+              mkdir -p "$TMPDIR"
+              # Every image here is named in full, by digest, on quay.io.
+              cat > "$CONTAINERS_REGISTRIES_CONF" <<REGISTRIES
+              unqualified-search-registries = []
+              REGISTRIES
+              cat > "$CONTAINERS_STORAGE_CONF" <<STORAGE
+              [storage]
+              driver = "overlay"
+              graphroot = "$HOME/.local/share/containers/storage"
+              runroot = "$HOME/.local/share/containers/run"
+              STORAGE
+              echo "buildah $(buildah --version | cut -d' ' -f3), storage $(buildah info --format '{{.store.GraphDriverName}}')"
+
+              # 3. BASE_IMAGE must hold BASE_COMMIT's version of each staged file (check-base.sh).
+              buildah pull -q "$BASE_IMAGE" > /dev/null
+              ctr="$(buildah from -q --pull=never "$BASE_IMAGE")"
+              buildah copy -q "$ctr" repo/ziax/check-base.sh work/base.sha256 /tmp/ziax/ > /dev/null
+              buildah run "$ctr" -- /bin/sh -c 'sh /tmp/ziax/check-base.sh < /tmp/ziax/base.sha256'
+              buildah rm "$ctr" > /dev/null
+
+              # 4. The image, labelled as build.sh labels it.
+              local_image="localhost/ziax-quay:$TAG"
+              buildah build \
+                --file repo/ziax/Containerfile \
+                --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+                --label "org.opencontainers.image.source=$SOURCE_URL" \
+                --label "org.opencontainers.image.revision=$FORK_COMMIT" \
+                --label "org.opencontainers.image.version=$TAG" \
+                --label "org.opencontainers.image.base.name=$BASE_IMAGE" \
+                --label "ltd.ziax.quay.base-commit=$BASE_COMMIT" \
+                --tag "$local_image" \
+                work/context
+
+              # 5. The smoke test (smoke.sh), as an arbitrary user in group 0.
+              ctr="$(buildah from -q --pull=never "$local_image")"
+              buildah copy -q "$ctr" repo/ziax/smoke.sh /tmp/ziax/ > /dev/null
+              buildah run --user "$SMOKE_UID:0" "$ctr" -- /bin/bash /tmp/ziax/smoke.sh
+              buildah rm "$ctr" > /dev/null
+
+              # One OCI manifest, as build.sh publishes it, which the publish step copies as it is.
+              buildah push -q --format oci --digestfile work/digest "$local_image" "oci:work/oci:$TAG"
+              echo "Built and tested $IMAGE:$TAG, $(cat work/digest)"
+          - name: publish
+            image: quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
+            workingDir: $(workspaces.source.path)
+            env:
+              - name: PUSH
+                value: $(params.PUSH)
+              - name: DOCKERCONFIG_BOUND
+                value: $(workspaces.dockerconfig.bound)
+              - name: DOCKERCONFIG_PATH
+                value: $(workspaces.dockerconfig.path)
+              - name: HOME
+                value: /tekton/home
+            computeResources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+                ephemeral-storage: 64Mi
+              limits:
+                cpu: "1"
+                memory: 256Mi
+                ephemeral-storage: 128Mi
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              # shellcheck source=/dev/null
+              . work/build.env
+              ref="$IMAGE:$TAG"
+              built="$(cat work/digest)"
+              if [ "$PUSH" != "true" ]; then
+                echo "Built and tested, not pushed (PUSH is $PUSH): $ref@$built"
+                printf '%s@%s' "$ref" "$built" > "$(results.IMAGE_URL.path)"
+                exit 0
+              fi
+              [ "$DOCKERCONFIG_BOUND" = "true" ] || { echo "A push needs the dockerconfig workspace" >&2; exit 1; }
+              auth=(--authfile "$DOCKERCONFIG_PATH/.dockerconfigjson")
+
+              # Once per tag: the Subscription on man1-prod1 pins the digest a tag was first published with.
+              format='{{index .Labels "org.opencontainers.image.revision"}} {{index .Labels "org.opencontainers.image.base.name"}} {{.Digest}}'
+              if lookup="$(skopeo inspect "${auth[@]}" --format "$format" "docker://$ref" 2> "$HOME/lookup.err")"; then
+                read -r revision base digest <<< "$lookup"
+                if [ "$revision" != "$FORK_COMMIT" ] || [ "$base" != "$BASE_IMAGE" ]; then
+                  echo "$ref exists but is not $FORK_COMMIT over $BASE_IMAGE; it is never pushed over" >&2
+                  exit 1
+                fi
+                echo "$ref was published already, as $IMAGE@$digest; left as it is"
+              elif grep -q -i 'manifest unknown' "$HOME/lookup.err"; then
+                skopeo copy "${auth[@]}" --preserve-digests "oci:work/oci:$TAG" "docker://$ref"
+                raw="$(skopeo inspect "${auth[@]}" --raw "docker://$ref")"
+                grep -q 'application/vnd.oci.image.manifest.v1+json' <<< "$raw" ||
+                  { echo "$ref was not pushed as a single OCI manifest" >&2; exit 1; }
+                digest="$(skopeo inspect "${auth[@]}" --format '{{.Digest}}' "docker://$ref")"
+                [ "$digest" = "$built" ] || { echo "$ref is $digest, not the built $built" >&2; exit 1; }
+                echo "Published $ref as $IMAGE@$digest"
+              else
+                echo "Could not look $ref up: $(cat "$HOME/lookup.err")" >&2
+                exit 1
+              fi
+              printf '%s@%s' "$ref" "$digest" > "$(results.IMAGE_URL.path)"

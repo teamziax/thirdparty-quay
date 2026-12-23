@@ -1,0 +1,46 @@
+# Ziax's Quay image for a pull request into a ziax/<version> branch: built and tested as the push would build it, and
+# pushed nowhere (pipelines/ziax-quay-image.yaml). Pipelines-as-Code reads this from master, the default branch, so a
+# pull request can't change what runs for it.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: ziax-quay-pull-request
+  annotations:
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      event == "pull_request" && target_branch.matches("^ziax/[0-9]+[.][0-9]+[.][0-9]+$")
+    pipelinesascode.tekton.dev/pipeline: ".tekton/pipelines/ziax-quay-image.yaml"
+    pipelinesascode.tekton.dev/max-keep-runs: "10"
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    # As the push run's.
+    kueue.konflux-ci.dev/requests-cpu: 1300m
+    kueue.konflux-ci.dev/requests-memory: 2816Mi
+    kueue.konflux-ci.dev/requests-ephemeral-storage: 8320Mi
+spec:
+  pipelineRef:
+    name: ziax-quay-image
+  params:
+    - name: repo-url
+      value: "{{ repo_url }}"
+    - name: revision
+      value: "{{ revision }}"
+    - name: push
+      value: "false"
+  timeouts:
+    pipeline: 45m
+  taskRunTemplate:
+    serviceAccountName: build
+  taskRunSpecs:
+    - pipelineTaskName: image
+      podTemplate:
+        hostUsers: false
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          fsGroup: 1000
+          fsGroupChangePolicy: OnRootMismatch
+  workspaces:
+    - name: source
+      emptyDir: {}
+    - name: basic-auth
+      secret:
+        secretName: "{{ git_auth_secret }}"
