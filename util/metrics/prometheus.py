@@ -200,6 +200,28 @@ class PrometheusPlugin(object):
         return getattr(self.state, name, None)
 
 
+# Every push goes through this one opener. prometheus_client's default handler builds an opener per
+# push, and on Python 3.12 each opener's HTTPSHandler makes an SSLContext that loads the system CA
+# bundle. The opener and its handlers refer to each other, so the context is freed only when the
+# cycle collector reaches them. In an idle gevent process (a gunicorn master, or a secscan or
+# blobstream worker), a collection that runs mid-push sometimes moves the live opener to the oldest
+# generation, which such a process never collects. Each stranded opener keeps its CA bundle, and
+# those processes grew by about 14 MiB a day until quay-app reached its memory limit.
+_PUSH_OPENER = urllib.request.build_opener()
+
+
+def _push_handler(url, method, timeout, headers, data):
+    def handle():
+        request = urllib.request.Request(url, data=data, method=method)
+        for name, value in headers:
+            request.add_header(name, value)
+        with _PUSH_OPENER.open(request, timeout=timeout) as resp:
+            if resp.code >= 400:
+                raise IOError("error talking to pushgateway: {0} {1}".format(resp.code, resp.msg))
+
+    return handle
+
+
 class ThreadPusher(threading.Thread):
     def __init__(self, app):
         super(ThreadPusher, self).__init__()
@@ -221,6 +243,7 @@ class ThreadPusher(threading.Thread):
                     job=self._app.config.get("PROMETHEUS_NAMESPACE", "quay"),
                     registry=REGISTRY,
                     grouping_key=process_grouping_key(),
+                    handler=_push_handler,
                 )
                 logger.debug(
                     "pushed registry to pushgateway at %s with grouping key %s",
