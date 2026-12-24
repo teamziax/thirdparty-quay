@@ -5,8 +5,11 @@
 # Python modules and Jinja templates can be carried this way. This repository's own tooling, ziax/ and .teamcity/, is
 # not part of the image.
 #
-# FORK_COMMIT is the commit to build: on TeamCity the revision the build checked out, locally HEAD. Only committed
+# FORK_COMMIT is the commit to build, HEAD unless set. Only committed
 # changes are built.
+#
+# stage.sh, check-base.sh and smoke.sh do the work the Tekton build shares (master's .tekton/); this runs them with a
+# container engine.
 #
 # PUSH=false, the default, builds and smoke-tests the image and pushes nothing. PUSH=true also publishes it as
 # IMAGE:<BASE_VERSION>-<first 12 hex of FORK_COMMIT>, once: a tag that already exists is never pushed over, because
@@ -29,13 +32,7 @@ fail() {
   exit 1
 }
 REPO="$(git -C "$HERE" rev-parse --show-toplevel)"
-FORK_COMMIT="${FORK_COMMIT:-$(git -C "$REPO" rev-parse HEAD)}"
-for name in BASE_IMAGE BASE_VERSION BASE_COMMIT SOURCE_URL FORK_COMMIT IMAGE; do
-  [ -n "${!name:-}" ] || fail "source.env does not set $name"
-done
-[[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ && "$FORK_COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
-  fail "BASE_COMMIT and FORK_COMMIT must be full commit hashes"
-[[ "$BASE_IMAGE" =~ ^[^:@]+@sha256:[0-9a-f]{64}$ ]] || fail "BASE_IMAGE must be pinned by digest alone"
+export FORK_COMMIT="${FORK_COMMIT:-$(git -C "$REPO" rev-parse HEAD)}"
 
 TAG="$BASE_VERSION-${FORK_COMMIT:0:12}"
 # A name of this build's own in the Docker daemon the agents share, removed when the build ends.
@@ -47,57 +44,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. The commit, which must be built on BASE_COMMIT. A checkout without BASE_COMMIT is too shallow to tell.
-for commit in "$BASE_COMMIT" "$FORK_COMMIT"; do
-  git -C "$REPO" cat-file -e "$commit^{commit}" 2>/dev/null ||
-    fail "$commit is not in this checkout: build.sh needs this branch's history back to BASE_COMMIT"
-done
-git -C "$REPO" merge-base --is-ancestor "$BASE_COMMIT" "$FORK_COMMIT" ||
-  fail "FORK_COMMIT $FORK_COMMIT is not built on BASE_COMMIT $BASE_COMMIT"
-if [ -n "$(git -C "$REPO" status --porcelain)" ]; then
-  echo "The checkout has uncommitted changes. They are not built: the image takes $FORK_COMMIT's files"
-fi
+# 1 and 2. The commit, which must be built on BASE_COMMIT, and the files it changes, in WORK/context/overlay
+#    (stage.sh).
+"$HERE/stage.sh" "$WORK"
 
-# 2. What it changes. This repository's tooling and tests stay out of the image. Anything else but a changed Python
-#    module or Jinja template needs a full build of upstream's Containerfile, which this is not.
-files=()
-refused=()
-while IFS=$'\t' read -r status path; do
-  case "$path" in
-    ziax/* | .teamcity/* | test/* | */test/* | */conftest.py | *_test.py) continue ;;
-  esac
-  case "$status:$path" in
-    *:config-tool/* | *:web/* | *:static/*) refused+=("$status $path") ;;
-    M:*.py | M:*.jnj) files+=("$path") ;;
-    *) refused+=("$status $path") ;;
-  esac
-done < <(git -C "$REPO" diff --name-status --no-renames "$BASE_COMMIT" "$FORK_COMMIT")
-if [ "${#refused[@]}" -gt 0 ]; then
-  echo "Only changed Python modules and Jinja templates can be written over the upstream image. Not these:" >&2
-  printf '  %s\n' "${refused[@]}" >&2
-  exit 1
-fi
-[ "${#files[@]}" -gt 0 ] || fail "FORK_COMMIT changes nothing the image runs"
-echo "$FORK_COMMIT changes, since $BASE_COMMIT:"
-printf '  %s\n' "${files[@]}"
-mkdir -p "$WORK/context/overlay"
-git -C "$REPO" archive "$FORK_COMMIT" -- "${files[@]}" | tar -x -C "$WORK/context/overlay"
-
-# 3. BASE_IMAGE must hold BASE_COMMIT's version of each of those files, or the changes would be written over code the
-#    image does not run, undoing whatever it has in their place.
+# 3. BASE_IMAGE must hold BASE_COMMIT's version of each of those files (check-base.sh, run in BASE_IMAGE).
 "$ENGINE" pull -q "$BASE_IMAGE" >/dev/null
-expected="$(for f in "${files[@]}"; do
-  printf '%s  %s\n' "$(git -C "$REPO" show "$BASE_COMMIT:$f" | sha256sum | cut -d' ' -f1)" "$f"
-done)"
-actual="$("$ENGINE" run --rm --entrypoint /bin/sh "$BASE_IMAGE" \
-  -c 'cd /quay-registry && sha256sum "$@"' sh "${files[@]}")"
-if [ "$expected" != "$actual" ]; then
-  echo "BASE_IMAGE does not hold BASE_COMMIT's version of these files. In git:" >&2
-  echo "$expected" >&2
-  echo "In the image:" >&2
-  echo "$actual" >&2
-  exit 1
-fi
+"$ENGINE" run --rm -i --entrypoint /bin/sh "$BASE_IMAGE" -c "$(cat "$HERE/check-base.sh")" < "$WORK/base.sha256"
 
 # 4. The image.
 progress=()
@@ -113,29 +66,9 @@ progress=()
   --tag "$LOCAL" \
   "$WORK/context"
 
-# 5. Smoke test. render writes a config.yaml of $1, renders Quay's nginx configuration from it with the image's own
-#    conf/init/nginx_conf_create.py, as the image does when it boots, checks the result with nginx -t, and prints the
-#    blob location. It runs as OpenShift runs Quay: an arbitrary user in group 0, so a file or directory that lost its
-#    group-write bit fails it. SMOKE_UID overrides the user for rootless podman, which maps too few IDs for
-#    OpenShift's.
-render() {
-  "$ENGINE" run --rm --user "${SMOKE_UID:-1000690000}:0" --entrypoint /bin/bash "$LOCAL" -c '
-    set -euo pipefail
-    cd /quay-registry
-    printf "%s\n" "$1" > conf/stack/config.yaml
-    python conf/init/nginx_conf_create.py
-    nginx -t -q -c /quay-registry/conf/nginx/nginx.conf
-    sed -n "/blobs\/ {/,/^}/p" conf/nginx/server-base.conf' render "$1"
-}
-with="$(render 'BLOB_UPLOAD_CLIENT_BODY_BUFFER_SIZE: 4m')"
-grep -q -x '    client_body_buffer_size 4m;' <<<"$with" ||
-  fail "$(printf 'BLOB_UPLOAD_CLIENT_BODY_BUFFER_SIZE did not reach the blob location:\n%s' "$with")"
-without="$(render 'SERVER_HOSTNAME: smoke.invalid')"
-if grep -q client_body_buffer_size <<<"$without"; then
-  fail "client_body_buffer_size is rendered although config.yaml does not set BLOB_UPLOAD_CLIENT_BODY_BUFFER_SIZE"
-fi
-echo "Smoke test passed: nginx -t accepts the rendered configuration, and the blob location gets" \
-  "client_body_buffer_size exactly when config.yaml sets BLOB_UPLOAD_CLIENT_BODY_BUFFER_SIZE"
+# 5. The smoke test (smoke.sh), run as OpenShift runs Quay: an arbitrary user in group 0. SMOKE_UID overrides the user
+#    for rootless podman, which maps too few IDs for OpenShift's.
+"$ENGINE" run --rm --user "${SMOKE_UID:-1000690000}:0" --entrypoint /bin/bash "$LOCAL" -c "$(cat "$HERE/smoke.sh")"
 
 if [ "$PUSH" != true ]; then
   echo "PUSH=$PUSH: $IMAGE:$TAG was built and tested, and is not pushed"
