@@ -132,6 +132,14 @@ objects. Leave it enabled to catch orphaned objects. The queue tolerates
 objects already removed by the sweep. Expiry of tracked uploads and cleanup
 of incomplete multipart uploads run separately.
 
+The R2 driver reads up to 8 MiB before starting a staging write. It skips
+empty requests and uses one PutObject for smaller bodies. It also uses
+PutObject for exactly 8 MiB when the range declares that size. Otherwise
+it uploads up to two 8 MiB parts concurrently per request. Budget
+for 16 MiB of part data per active multipart writer plus SDK, nginx and
+application overhead. Hashing and decompression still follow input order.
+An incomplete upload never advances the recorded offset.
+
 Test uniform and uneven PATCH sizes against a disposable R2 bucket. R2
 requires equal non-final multipart sizes. Incompatible uploads stream back
 through Quay for reassembly, so budget for that extra traffic.

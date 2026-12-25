@@ -1,11 +1,11 @@
 import os
-from test.fixtures import *
-from test.registry.liveserverfixture import *
 
 import pytest
 
 from data.database import close_db_filter, configure
 from storage import Storage
+from test.fixtures import *
+from test.registry.liveserverfixture import *
 from util.security.instancekeys import InstanceKeys
 
 
@@ -71,10 +71,11 @@ def app_reloader(liveserver, server_executor):
     os.environ.get("TEST_DATABASE_URI") is not None, reason="not supported for non SQLite testing"
 )
 def test_storage_proxy_auth(
-    storage, liveserver_app, liveserver_session, is_proxying_enabled, app_reloader
+    storage, liveserver_app, liveserver_session, is_proxying_enabled, app_reloader, request
 ):
-    # Activate direct download on the fake storage.
+    # FakeStorage is shared with registry endpoint tests in the same process.
     storage.put_content(["test"], "supports_direct_download", b"true")
+    request.addfinalizer(lambda: storage.remove(["test"], "supports_direct_download"))
 
     # Get the unwrapped URL.
     direct_download_url = storage.get_direct_download_url(["test"], "somepath")

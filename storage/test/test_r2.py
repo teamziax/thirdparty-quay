@@ -1,11 +1,14 @@
 import base64
+import json
 from contextlib import nullcontext
 from io import BytesIO
+from threading import Event
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from moto import mock_aws
@@ -44,6 +47,111 @@ def backend(settings, signing_key, queue=None):
     driver = get_storage_driver("rgw", queue, provider, None, ["CloudFlareStorage", settings])
     provider.get_volume_file.assert_called_once_with("quay-blobs.pem", mode="rb")
     return driver
+
+
+@pytest.fixture
+def staging(settings, signing_key):
+    driver = backend(settings, signing_key)
+    driver._cloud_conn = Mock()
+    driver._initialized = True
+    return driver
+
+
+@pytest.mark.parametrize("length", [-1, 0])
+def test_empty_final_put_preserves_staging(staging, length):
+    upload_id, metadata = staging.initiate_chunked_upload()
+    _, metadata, _ = staging.stream_upload_chunk(upload_id, 0, 3, BytesIO(b"abc"), metadata)
+    client = staging.get_cloud_conn()
+    client.reset_mock()
+    result = staging.stream_upload_chunk(upload_id, 3, length, BytesIO(), metadata)
+    assert result == (0, metadata, None)
+    assert not client.mock_calls
+
+
+@pytest.mark.parametrize("length", [-1, 3])
+def test_single_put_respects_range_and_content_type(staging, length):
+    upload_id, metadata = staging.initiate_chunked_upload()
+    stream = BytesIO(b"abc" if length < 0 else b"abc-extra")
+    size, updated, error = staging.stream_upload_chunk(
+        upload_id, 7, length, stream, metadata, content_type="application/octet-stream"
+    )
+    assert size == stream.tell() == 3
+    assert error is None
+    assert not staging._chunk_list_from_metadata(metadata)
+    chunk = staging._chunk_list_from_metadata(updated)[0]
+    assert (chunk.offset, chunk.length) == (7, 3)
+    client = staging.get_cloud_conn()
+    client.put_object.assert_called_once_with(
+        Bucket="test-bucket",
+        Key=staging._init_path(chunk.path),
+        Body=b"abc",
+        ContentType="application/octet-stream",
+    )
+    client.create_multipart_upload.assert_not_called()
+
+
+def test_parallel_parts_are_bounded_and_completed_in_order(staging):
+    staging._part_size = 4
+    client = staging.get_cloud_conn()
+    client.create_multipart_upload.return_value = {"UploadId": "test"}
+    stream = BytesIO(b"abcdefghij")
+    second = Event()
+
+    def upload_part(PartNumber, **kwargs):
+        if PartNumber == 1:
+            assert second.wait(timeout=5)
+            # The third part cannot be read while the first two are outstanding.
+            assert stream.tell() == 8
+        elif PartNumber == 2:
+            second.set()
+        return {"ETag": kwargs["Body"].decode()}
+
+    client.upload_part.side_effect = upload_part
+    upload_id, metadata = staging.initiate_chunked_upload()
+    size, updated, error = staging.stream_upload_chunk(upload_id, 0, -1, stream, metadata)
+    assert (size, error) == (10, None)
+    assert staging._chunk_list_from_metadata(updated)[0].length == 10
+    assert client.complete_multipart_upload.call_args.kwargs["MultipartUpload"]["Parts"] == [
+        {"PartNumber": 1, "ETag": "abcd"},
+        {"PartNumber": 2, "ETag": "efgh"},
+        {"PartNumber": 3, "ETag": "ij"},
+    ]
+    client.abort_multipart_upload.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "put_object",
+        "create_multipart_upload",
+        "upload_part",
+        "complete_multipart_upload",
+        "truncated",
+    ],
+)
+def test_failed_staging_never_advances_upload(staging, failure):
+    staging._part_size = 4
+    client = staging.get_cloud_conn()
+    client.create_multipart_upload.return_value = {"UploadId": "test"}
+    client.upload_part.return_value = {"ETag": "etag"}
+    data = b"abc" if failure == "put_object" else b"abcdef"
+    length = len(data)
+    if failure == "truncated":
+        length += 1
+    else:
+        operation = getattr(client, failure)
+        operation.side_effect = ClientError({"Error": {"Code": "InternalError"}}, failure)
+    upload_id, metadata = staging.initiate_chunked_upload()
+    size, updated, error = staging.stream_upload_chunk(
+        upload_id, 0, length, BytesIO(data), metadata
+    )
+    assert isinstance(error, (ClientError, IOError))
+    assert size == 0
+    assert updated == metadata
+    if failure in ("upload_part", "complete_multipart_upload", "truncated"):
+        client.abort_multipart_upload.assert_called_once()
+    else:
+        client.abort_multipart_upload.assert_not_called()
 
 
 def test_private_origin(settings, signing_key):
@@ -130,12 +238,13 @@ def test_missing_config_provider_fails_closed(settings):
     "sizes,reassemble",
     [
         ([16], False),
+        ([16 * 1024**2 + 37], False),
         ([5 * 1024**2, 5 * 1024**2, 32], False),
         ([5 * 1024**2, 6 * 1024**2, 32], True),
         ([5 * 1024**2, 6 * 1024**2], True),
         ([32, 16], True),
     ],
-    ids=["single", "uniform", "uneven", "larger-final", "small"],
+    ids=["single", "multipart", "uniform", "uneven", "larger-final", "small"],
 )
 def test_chunked_upload_and_delete(settings, signing_key, monkeypatch, sizes, reassemble):
     endpoint = "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.r2.cloudflarestorage.com"
@@ -149,26 +258,31 @@ def test_chunked_upload_and_delete(settings, signing_key, monkeypatch, sizes, re
         driver = backend(settings, signing_key, queue)
         upload_id, metadata = driver.initiate_chunked_upload()
         parts = []
+        offset = 0
         for index, length in enumerate(sizes):
             part = bytes([index + 1]) * length
             parts.append(part)
             size, metadata, error = driver.stream_upload_chunk(
-                upload_id, 0, len(part), BytesIO(part), metadata
+                upload_id, offset, len(part), BytesIO(part), metadata
             )
             assert size == len(part)
             assert error is None
+            offset += size
         path = "sha256/aa/" + "a" * 64
         with patch.object(driver, "stream_write", wraps=driver.stream_write) as stream_write:
             enqueue = driver.complete_chunked_upload(upload_id, path, metadata)
             assert stream_write.called is reassemble
         queue.batch_insert.assert_not_called()
+        chunks = driver._chunk_list_from_metadata(metadata)
         if reassemble:
             assert enqueue is None
-            for chunk in driver._chunk_list_from_metadata(metadata):
-                assert not driver.exists(chunk.path)
         else:
             enqueue()
-            assert put.call_count == len(sizes)
+            jobs = [json.loads(call.args[1]) for call in put.call_args_list]
+            assert [job["path"] for job in jobs] == [chunk.path for chunk in chunks]
+            for job in jobs:
+                driver.cleanup_queued_chunk(job["path"])
+        assert not any(driver.exists(chunk.path) for chunk in chunks)
         assert driver.get_content(path) == b"".join(parts)
         driver.remove(path)
         assert not driver.exists(path)

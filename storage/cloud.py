@@ -547,8 +547,8 @@ class _CloudStorage(BaseStorageV2):
 
         # We are going to upload each chunk to a separate key
         chunk_path = self._rel_upload_path(str(uuid4()))
-        bytes_written, write_error = self._stream_write_internal(
-            chunk_path, in_fp, cancel_on_error=False, size=length, content_type=content_type
+        bytes_written, write_error = self._write_upload_chunk(
+            chunk_path, in_fp, length, content_type
         )
 
         new_metadata = copy.deepcopy(storage_metadata)
@@ -558,6 +558,11 @@ class _CloudStorage(BaseStorageV2):
             new_metadata[_CHUNKS_KEY].append(_PartUploadMetadata(chunk_path, offset, bytes_written))
 
         return bytes_written, new_metadata, write_error
+
+    def _write_upload_chunk(self, path, in_fp, length, content_type):
+        return self._stream_write_internal(
+            path, in_fp, cancel_on_error=False, size=length, content_type=content_type
+        )
 
     def _chunk_generator(self, chunk_list):
         for chunk in chunk_list:
