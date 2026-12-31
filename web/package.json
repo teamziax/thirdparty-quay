@@ -104,7 +104,7 @@
     "happy-dom": "^21.0.4",
     "html-webpack-plugin": "^5.5.0",
     "jws": "^4.0.1",
-    "moment": "^2.29.4",
+    "moment": "^2.31.0",
     "prettier": "^3.0.3",
     "raw-loader": "^4.0.2",
     "react-dom": "^18.2.0",
